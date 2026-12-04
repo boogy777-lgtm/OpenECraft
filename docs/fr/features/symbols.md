@@ -76,6 +76,8 @@ Faites glisser un séparateur pour redimensionner son volet ou utilisez les bout
 au-dessus du dessin pour masquer l'un des volets. La sélection d'un symbole ajuste à
 la vue son dessin, ses libellés et ses points de connexion. Cliquez sur **Ajuster**
 pour retrouver la vue d'ensemble après un zoom ou un déplacement.
+Les arcs de cercle d'une bibliothèque de symboles conservent leur centre, leur rayon,
+leur angle de départ et leur angle de balayage. Ces valeurs se modifient dans les propriétés de l'arc sélectionné.
 Un élément sélectionné montre des **poignées** comme les formes d'une page : les coins et
 milieux des bords des rectangles, les coins des images (le rapport d'aspect est
 conservé), les extrémités et sommets des lignes et polylignes, quatre points d'un cercle

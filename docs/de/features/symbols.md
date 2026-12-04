@@ -71,6 +71,8 @@ Sie einen Trenner, um die Breite zu ändern, oder blenden Sie die Bereiche mit d
 Schaltflächen über der Zeichenfläche aus. Beim Auswählen eines Symbols werden seine
 Grafik, Beschriftungen und Anschlusspunkte eingepasst. Mit **Einpassen** kehren Sie
 nach dem Zoomen oder Verschieben zur Gesamtansicht zurück.
+Kreisbögen in einer Symbolbibliothek behalten Mittelpunkt, Radius, Start- und
+Öffnungswinkel. Diese Werte lassen sich in den Eigenschaften des ausgewählten Bogens ändern.
 Ein ausgewähltes Element zeigt **Griffe** wie die Formen einer Seite: die Ecken und
 Kantenmitten von Rechtecken, die Ecken von Bildern (das Seitenverhältnis bleibt), die
 Enden und Eckpunkte von Linien und Polylinien, vier Punkte eines Kreises für seinen

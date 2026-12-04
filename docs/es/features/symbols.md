@@ -75,6 +75,8 @@ un separador para cambiar el ancho del panel o use los botones sobre el lienzo p
 ocultarlo. Al seleccionar un símbolo, su dibujo, sus rótulos y sus puntos de conexión
 se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampliar o
 desplazar el dibujo.
+Los arcos circulares de una biblioteca de símbolos conservan el centro, el radio, el
+ángulo inicial y el ángulo de barrido. Estos valores se editan en las propiedades del arco seleccionado.
 Un elemento seleccionado muestra **tiradores** como las formas de una página: las
 esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
 imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y

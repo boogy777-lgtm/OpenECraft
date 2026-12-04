@@ -5,6 +5,10 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
 
 ## [0.1.6] - unreleased
 
+- **Editable circular arcs in symbols**: symbol libraries can store a circular arc
+  with its centre, radius, start angle and sweep. The symbol editor can edit these
+  properties without turning the arc into a polyline.
+
 - **Resizable symbol canvas**: the drawing fills the remaining space beside the
   collapsible library and properties panes. Library buttons stack in a narrow pane and
   pair up again when it widens. Selecting a symbol fits its drawing and labels to the

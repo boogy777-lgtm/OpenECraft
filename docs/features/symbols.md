@@ -63,6 +63,8 @@ The canvas fills the space between the **Library** and **Properties** panes. Dra
 divider to resize its pane, or use the buttons above the canvas to hide either pane.
 Selecting a symbol fits its graphics, labels and connection points to the canvas.
 Use **Fit** to restore the full view after zooming or panning.
+Circular arcs in a symbol library retain their centre, radius, start angle and
+sweep. These values can be edited in the properties of a selected arc.
 A selected element shows **grips** like the shapes of a page: the corners and edge
 middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
 corner points of lines and polylines, four points on a circle for its radius. Its round
