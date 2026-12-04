@@ -16,6 +16,7 @@ use openecraft_core::parts;
 use openecraft_core::settings;
 use openecraft_core::symbols::{self, Anchor, Func, SymbolRef};
 use openecraft_core::symlib::Symbols;
+use openecraft_core::symlib::trim::{plan_trim, TrimMode};
 use openecraft_core::arrange::{self, Align};
 use openecraft_core::netlist::junctions;
 use openecraft_core::{cabledef, conndef, graphics, macro_boxes, render, routing};
@@ -60,6 +61,18 @@ pub static CTX_COMMANDS: &[CtxSpec] = &[
         help:tr_const!("Installs symbol definitions while preserving local revisions and returns a key per input"),
         params:&[param("definitions",Kind::Object,tr_const!("Symbol definitions in an items array"))],
         run: |c, a| c.edit(|p| merge_symbol_definitions(p, a)),
+    },
+    CtxSpec {
+        name: "trim_symbol_curve",
+        help: tr_const!("Trims a user symbol stroke at the crossings around the indicated point"),
+        params: &[
+            param("symbol", Kind::Str, tr_const!("Symbol key")),
+            param("x", Kind::Num, tr_const!("X position in mm")),
+            param("y", Kind::Num, tr_const!("Y position in mm (downwards)")),
+            optional("tolerance", Kind::Num, tr_const!("Maximum distance from the stroke in mm (default: 0.1)")),
+            optional("keep", Kind::Bool, tr_const!("Keep the indicated span instead of removing it")),
+        ],
+        run: |c, a| c.edit(|p| trim_symbol_curve(p, a)),
     },
     CtxSpec {
         name:"set_pin_connection_directions",
@@ -937,6 +950,21 @@ fn create_symbol_from_image(prj: &mut Project, a: &Args) -> Result<Value, String
     let out = json!({ "key": u.key, "pins": u.pins.iter().map(|pin| &pin.label).collect::<Vec<_>>(), "graphics": u.prims.len(), "problems": openecraft_core::symlib::problems(&u) });
     prj.symbols.push(u);
     Ok(out)
+}
+
+fn trim_symbol_curve(prj: &mut Project, a: &Args) -> Result<Value, String> {
+    let key = a.req("symbol");
+    let x = num_in(a, "x", f32::MIN, f32::MAX)?.expect("required x");
+    let y = num_in(a, "y", f32::MIN, f32::MAX)?.expect("required y");
+    let tolerance = num_in(a, "tolerance", 0.0, f32::MAX)?.unwrap_or(0.1);
+    let mode = if a.flag("keep") { TrimMode::Keep } else { TrimMode::Remove };
+    let index = prj.symbols.iter().position(|s| s.key == key).ok_or_else(|| tr_fmt!("Unknown user symbol: {}", key))?;
+    let Some(plan) = plan_trim(&prj.symbols[index].prims, p(x, y), tolerance, mode) else {
+        return Ok(json!({ "changed": false }));
+    };
+    let ends = plan.ends;
+    let count = plan.apply(&mut prj.symbols[index].prims);
+    Ok(json!({ "changed": true, "ends": ends, "pieces": count }))
 }
 
 fn import_ema(prj: &mut Project, a: &Args) -> Result<Value, String> {

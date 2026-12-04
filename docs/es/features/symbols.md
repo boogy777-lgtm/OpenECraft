@@ -77,6 +77,9 @@ se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampl
 desplazar el dibujo.
 Los arcos circulares de una biblioteca de símbolos conservan el centro, el radio, el
 ángulo inicial y el ángulo de barrido. Estos valores se editan en las propiedades del arco seleccionado.
+Con **Recortar curva**, apunte a un trazo para ver el tramo entre cruces. Haga clic
+para eliminarlo o conservarlo según el modo seleccionado. Un círculo recortado
+se convierte en un arco circular editable.
 Un elemento seleccionado muestra **tiradores** como las formas de una página: las
 esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
 imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y

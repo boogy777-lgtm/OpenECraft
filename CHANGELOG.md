@@ -5,6 +5,10 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
 
 ## [0.1.6] - unreleased
 
+- **Trim curve in the symbol editor**: point at a stroke and click to remove or keep
+  the indicated span. The same operation is available as `trim_symbol_curve` from
+  the command line and MCP.
+
 - **Editable circular arcs in symbols**: symbol libraries can store a circular arc
   with its centre, radius, start angle and sweep. The symbol editor can edit these
   properties without turning the arc into a polyline.

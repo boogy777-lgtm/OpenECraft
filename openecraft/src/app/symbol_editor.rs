@@ -8,6 +8,7 @@ use openecraft_core::letter_codes;
 use crate::io::Purpose;
 use openecraft_core::symbols::{self, Prim};
 use openecraft_core::symlib::{self, SymbolLibrary, UserPin, UserSymbol};
+use openecraft_core::symlib::trim::TrimMode;
 use egui::RichText;
 pub(crate) use openecraft_panes::app::symbol_editor::*;
 
@@ -122,7 +123,19 @@ impl App {
                         ui.text_edit_singleline(&mut se.text);
                     });
                 }
-                let hint = tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid");
+                let hint = if se.tool == SymTool::Trim {
+                    let label = match se.trim_mode {
+                        TrimMode::Remove => tr("Remove indicated span"),
+                        TrimMode::Keep => tr("Keep indicated span"),
+                    };
+                    egui::ComboBox::from_id_salt("symbol_trim_mode").selected_text(label).truncate().show_ui(ui, |ui| {
+                        ui.selectable_value(&mut se.trim_mode, TrimMode::Remove, tr("Remove indicated span"));
+                        ui.selectable_value(&mut se.trim_mode, TrimMode::Keep, tr("Keep indicated span"));
+                    });
+                    tr("Point at a stroke to preview the span · click to trim · Esc to finish")
+                } else {
+                    tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid")
+                };
                 if ui.available_height() >= 64.0 {
                     egui::Panel::bottom("symbol_canvas_hint").frame(egui::Frame::NONE).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(hint).weak()).truncate()).on_hover_text(hint);
@@ -268,9 +281,10 @@ fn library_tools(ui: &mut egui::Ui, se: &mut SymbolEditor, prj: &mut Project, ac
 fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
     let icon_width = ui.spacing().interact_size.y;
     let gap = ui.spacing().item_spacing.x;
+    let trim = tr("Trim curve");
     let full_width = SymTool::ALL.iter().map(|(_, label, _)| {
         button_text_width(ui, tr(label)).max(ui.spacing().interact_size.x)
-    }).sum::<f32>() + gap * (SymTool::ALL.len() - 1) as f32;
+    }).sum::<f32>() + gap * SymTool::ALL.len() as f32 + icon_width + button_text_width(ui, trim);
     let full = ui.available_width() >= full_width.ceil();
     let quick = ui.available_width() >= 2.0 * icon_width + gap;
     ui.horizontal(|ui| {
@@ -279,6 +293,9 @@ fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
                 if ui.selectable_label(se.tool == tool, tr(label)).on_hover_text(tr(tip)).clicked() {
                     se.set_tool(tool);
                 }
+            }
+            if icons::toggle_button(ui, Icon::TrimCurve, trim, se.tool == SymTool::Trim).clicked() {
+                se.set_tool(SymTool::Trim);
             }
         } else if quick && icons::toggle_button(ui, Icon::Select, tr("⬉ Select"), se.tool == SymTool::Select).clicked() {
             se.set_tool(SymTool::Select);
@@ -291,6 +308,10 @@ fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
                         se.set_tool(tool);
                         ui.close();
                     }
+                }
+                if ui.selectable_label(se.tool == SymTool::Trim, trim).clicked() {
+                    se.set_tool(SymTool::Trim);
+                    ui.close();
                 }
             });
         }

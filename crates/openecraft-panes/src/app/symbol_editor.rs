@@ -13,6 +13,7 @@ use openecraft_core::properties::{self, ObjectClass};
 use openecraft_core::render::{self, Draw, Ink, VAnchor};
 use openecraft_core::symbols::{self, Anchor, BlockAlign, BlockRow, FieldKind, Func, PictureSource, PlcPoint, Prim, PropertyBlock};
 use openecraft_core::symlib::{self, Hit, UserPin, UserSymbol, DRAW_SNAP};
+use openecraft_core::symlib::trim::{plan_trim, TrimMode};
 use crate::handles::{Handle, Handles, Turn};
 use egui::{pos2, vec2, Key, PointerButton, Pos2, RichText, Sense, Stroke};
 
@@ -32,6 +33,7 @@ pub enum SymTool {
     LabelField,
     AttributeBlock,
     PartPicture,
+    Trim,
 }
 
 impl SymTool {
@@ -57,6 +59,7 @@ pub struct SymbolEditor {
     pub show_properties: bool,
     pub fit_pending: bool,
     pub tool: SymTool,
+    pub trim_mode: TrimMode,
     start: Option<P>,
     hit: Option<Hit>,
     /// Pointer position of the running drag (symbol coordinates, snapped).
@@ -77,7 +80,7 @@ pub struct SymbolEditor {
 
 impl Default for SymbolEditor {
     fn default() -> Self {
-        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
+        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, trim_mode: TrimMode::default(), start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
     }
 }
 
@@ -114,6 +117,10 @@ impl SymbolEditor {
     pub fn set_tool(&mut self, t: SymTool) {
         self.tool = t;
         self.start = None;
+        if t == SymTool::Trim {
+            self.hit = None;
+            self.stop_drag();
+        }
     }
 }
 
@@ -690,6 +697,18 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
 
     // Mouse (not while fingers navigate)
     let clicked = resp.clicked_by(PointerButton::Primary);
+    let trim_preview = if se.tool == SymTool::Trim && !navigating {
+        let at = if clicked { resp.interact_pointer_pos().map(to_mm) } else { ptr };
+        match at.and_then(|q| plan_trim(&u.prims, q, 6.0 / zoom, se.trim_mode)) {
+            Some(plan) if clicked => {
+                plan.apply(&mut u.prims);
+                None
+            }
+            plan => plan,
+        }
+    } else {
+        None
+    };
     match (se.tool, snapped) {
         _ if navigating => {}
         (SymTool::Select, _) => select(ui, se, u, &resp, (to_mm, to_screen), (ptr, clicked)),
@@ -739,6 +758,17 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
     }
     draw_handles(ui, se, u, &painter, &pal, to_screen, resp.hover_pos());
     draw_pins(&mut d, u, se.hit);
+    if let Some(plan) = trim_preview {
+        let ink = match se.trim_mode {
+            TrimMode::Remove => Ink::Error,
+            TrimMode::Keep => Ink::Highlight,
+        };
+        let mut section = plan.section;
+        if let Prim::Line { dashed, .. } | Prim::Path { dashed, .. } = &mut section {
+            *dashed = false;
+        }
+        render::draw_prims(&mut d, &[section], &inst, ink);
+    }
     // Previews
     let mut g = EguiDraw { painter: &painter, origin, zoom: se.zoom, pal: &pal, force: Some(Ink::Ghost), mirror: None, textures: None, links: Vec::new() };
     if let (Some(a), Some(q)) = (se.start, snapped) {
@@ -749,7 +779,7 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
             _ => {}
         }
     }
-    if let (Some(q), true) = (snapped, se.tool != SymTool::Select) {
+    if let (Some(q), true) = (snapped, !matches!(se.tool, SymTool::Select | SymTool::Trim)) {
         let c = pos2(origin.x + q.x * se.zoom, origin.y + q.y * se.zoom);
         painter.circle_stroke(c, 3.0, Stroke::new(1.0, pal.ghost));
     }
