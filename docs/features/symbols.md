@@ -59,6 +59,10 @@ the top left corner, y downwards, on the 4 mm grid, each with a name and a point
 own); it answers with what the symbol still lacks. Filled shapes of a drawing stay
 filled only when they are black or nearly so; lighter ones become outlines. A picture
 file may hold up to 4 MiB.
+The canvas fills the space between the **Library** and **Properties** panes. Drag a
+divider to resize its pane, or use the buttons above the canvas to hide either pane.
+Selecting a symbol fits its graphics, labels and connection points to the canvas.
+Use **Fit** to restore the full view after zooming or panning.
 A selected element shows **grips** like the shapes of a page: the corners and edge
 middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
 corner points of lines and polylines, four points on a circle for its radius. Its round

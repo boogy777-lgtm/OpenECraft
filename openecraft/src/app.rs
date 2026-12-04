@@ -1065,6 +1065,7 @@ impl App {
             self.copy_project = None;
         }
         self.session.replace(prj, file_name, tracked);
+        self.symed.select_symbol(None);
         if std::mem::take(&mut self.closed) {
             // Opened from File › Start that stood alone: the project comes to the front.
             self.show_pane(crate::dock::main_document(self.workspace));

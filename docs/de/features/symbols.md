@@ -66,6 +66,11 @@ unten, im 4-mm-Raster, jeder mit eigenem Namen und eigenem Punkt); er antwortet 
 was dem Symbol noch fehlt. Gefüllte Formen einer Zeichnung bleiben nur gefüllt, wenn sie
 schwarz oder fast schwarz sind; hellere werden zu Umrissen. Eine Bilddatei darf bis zu
 4 MiB groß sein.
+Die Zeichenfläche füllt den Platz zwischen **Bibliothek** und **Eigenschaften**. Ziehen
+Sie einen Trenner, um die Breite zu ändern, oder blenden Sie die Bereiche mit den
+Schaltflächen über der Zeichenfläche aus. Beim Auswählen eines Symbols werden seine
+Grafik, Beschriftungen und Anschlusspunkte eingepasst. Mit **Einpassen** kehren Sie
+nach dem Zoomen oder Verschieben zur Gesamtansicht zurück.
 Ein ausgewähltes Element zeigt **Griffe** wie die Formen einer Seite: die Ecken und
 Kantenmitten von Rechtecken, die Ecken von Bildern (das Seitenverhältnis bleibt), die
 Enden und Eckpunkte von Linien und Polylinien, vier Punkte eines Kreises für seinen

@@ -70,6 +70,11 @@ izquierda, y hacia abajo, en la rejilla de 4 mm, cada uno con un nombre y un pun
 propios); su respuesta indica lo que aún le falta al símbolo. Las formas rellenas de un
 dibujo solo siguen rellenas si son negras o casi negras; las más claras se convierten en
 contornos. Un archivo de imagen puede ocupar hasta 4 MiB.
+El lienzo ocupa el espacio entre los paneles **Biblioteca** y **Propiedades**. Arrastre
+un separador para cambiar el ancho del panel o use los botones sobre el lienzo para
+ocultarlo. Al seleccionar un símbolo, su dibujo, sus rótulos y sus puntos de conexión
+se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampliar o
+desplazar el dibujo.
 Un elemento seleccionado muestra **tiradores** como las formas de una página: las
 esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
 imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y

@@ -4,7 +4,7 @@
 use openecraft_ui::icons::{self, Icon};
 use openecraft_i18n::{tr, tr_const, tr_fmt};
 use crate::editor::{EguiDraw, Palette};
-use openecraft_core::geom::{p, P, GRID};
+use openecraft_core::geom::{p, P, R, GRID};
 use openecraft_core::grips::symbol as symbol_grips;
 use openecraft_core::letter_codes;
 use openecraft_core::model::SymbolInst;
@@ -15,6 +15,9 @@ use openecraft_core::symbols::{self, Anchor, BlockAlign, BlockRow, FieldKind, Fu
 use openecraft_core::symlib::{self, Hit, UserPin, UserSymbol, DRAW_SNAP};
 use crate::handles::{Handle, Handles, Turn};
 use egui::{pos2, vec2, Key, PointerButton, Pos2, RichText, Sense, Stroke};
+
+const DEFAULT_ZOOM: f32 = 12.0;
+const MIN_ZOOM: f32 = 0.1;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SymTool {
@@ -50,39 +53,43 @@ pub struct SymbolEditor {
     pub open: bool,
     /// Key of the edited symbol.
     pub sel: Option<String>,
+    pub show_library: bool,
+    pub show_properties: bool,
+    pub fit_pending: bool,
     pub tool: SymTool,
-    pub start: Option<P>,
-    pub hit: Option<Hit>,
+    start: Option<P>,
+    hit: Option<Hit>,
     /// Pointer position of the running drag (symbol coordinates, snapped).
-    pub drag: Option<P>,
+    drag: Option<P>,
     /// The grip of the selected element being dragged and the grid point it was last
     /// dragged to.
-    pub grip: Option<(symbol_grips::Grab, Option<P>)>,
+    grip: Option<(symbol_grips::Grab, Option<P>)>,
     /// The selected element being turned.
-    pub turning: Option<(symbol_grips::Turning, Turn)>,
+    turning: Option<(symbol_grips::Turning, Turn)>,
     pub text: String,
     /// Pixels per millimetre.
     pub zoom: f32,
+    /// A fit can require less than the usual minimum; wheel steps share this limit.
+    min_zoom: f32,
     /// Where the symbol origin lies from the middle of the canvas, in pixels.
     pub pan: egui::Vec2,
 }
 
 impl Default for SymbolEditor {
     fn default() -> Self {
-        SymbolEditor { open: false, sel: None, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: 12.0, pan: egui::Vec2::ZERO }
+        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
     }
 }
 
-/// Size of the drawing canvas in pixels.
-pub const CANVAS: egui::Vec2 = vec2(400.0, 340.0);
-
 impl SymbolEditor {
-    /// Zooms and pans the canvas so that the symbol `u` fills most of it.
-    pub fn fit(&mut self, u: &UserSymbol) {
-        let b = symbols::bounds_of(&u.prims, u.pins.iter().map(|pin| pin.pos));
-        let (w, h) = (b.max.x - b.min.x, b.max.y - b.min.y);
-        self.zoom = (CANVAS.x * 0.8 / w.max(1.0)).min(CANVAS.y * 0.8 / h.max(1.0)).clamp(3.0, 60.0);
-        self.pan = -vec2(b.min.x + b.max.x, b.min.y + b.max.y) * 0.5 * self.zoom;
+    pub fn select_symbol(&mut self, key: Option<String>) {
+        if self.sel != key {
+            self.sel = key;
+            self.hit = None;
+            self.start = None;
+            self.stop_drag();
+            self.fit_pending = true;
+        }
     }
 
     /// True while a drag is running (the symbol is registered when it ends).
@@ -579,7 +586,7 @@ pub fn navigate(ui: &egui::Ui, se: &mut SymbolEditor, resp: &egui::Response) -> 
     }
     if let (true, Some(at)) = (gesture.zooms(), gesture.at) {
         let before = (at - resp.rect.center() - se.pan) / se.zoom;
-        se.zoom = (se.zoom * gesture.zoom).clamp(3.0, 60.0);
+        se.zoom = (se.zoom * gesture.zoom).clamp(se.min_zoom, 60.0);
         se.pan = at - resp.rect.center() - before * se.zoom;
     }
     let navigating = gesture.touch || (panning && resp.dragged_by(PointerButton::Primary));
@@ -600,35 +607,43 @@ pub fn handles(se: &SymbolEditor, u: &UserSymbol, to_screen: impl Fn(P) -> Pos2)
     Handles::new(symbol_grips::grips(prim), turn, symbol_grips::frame(prim).map_or(0.0, |f| f.angle), to_screen)
 }
 
-pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
+fn draw_grid(painter: &egui::Painter, rect: egui::Rect, origin: Pos2, zoom: f32, pal: &Palette) {
+    // At low zoom, draw a subset of the major grid that is still distinguishable.
+    let step = if zoom >= 8.0 { 1 } else { GRID as i32 * (4.0 / (zoom * GRID)).ceil().max(1.0) as i32 };
+    let spacing = step as f32 * zoom;
+    for axis in [0, 1] {
+        let lo = ((rect.min[axis] - origin[axis]) / spacing).ceil() as i32;
+        let hi = ((rect.max[axis] - origin[axis]) / spacing).floor() as i32;
+        for i in lo..=hi {
+            let mut a = rect.min;
+            let mut b = rect.max;
+            a[axis] = origin[axis] + i as f32 * spacing;
+            b[axis] = a[axis];
+            let color = if i == 0 { pal.frame } else if step != 1 || i % GRID as i32 == 0 { pal.grid } else { pal.grid.gamma_multiply(0.35) };
+            painter.line_segment([a, b], Stroke::new(if i == 0 { 1.0 } else { 0.5 }, color));
+        }
+    }
+}
+
+pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> egui::Rect {
     let pal = Palette::new(ui.visuals().dark_mode);
-    let (resp, painter) = ui.allocate_painter(CANVAS, Sense::click_and_drag());
+    let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     let rect = resp.rect;
+    if rect.width() < 1.0 || rect.height() < 1.0 {
+        return rect;
+    }
     painter.rect_filled(rect, 4.0, pal.paper);
+    if se.fit_pending && rect.width() >= 64.0 && rect.height() >= 64.0 {
+        fit_symbol(se, u, &painter, rect.size());
+        se.fit_pending = false;
+    }
     let navigating = navigate(ui, se, &resp);
     let origin = rect.center() + se.pan;
     let zoom = se.zoom;
     let to_mm = move |s: egui::Pos2| p((s.x - origin.x) / zoom, (s.y - origin.y) / zoom);
     let to_screen = move |q: P| pos2(origin.x + q.x * zoom, origin.y + q.y * zoom);
-    // Grid: millimetres and the 4 mm connection grid.
     let painter = painter.with_clip_rect(rect);
-    let (lo, hi) = ((rect.min - origin) / se.zoom, (rect.max - origin) / se.zoom);
-    for i in lo.x.floor() as i32..=hi.x.ceil() as i32 {
-        let x = origin.x + i as f32 * se.zoom;
-        let major = i % GRID as i32 == 0;
-        if major || se.zoom >= 8.0 {
-            let c = if i == 0 { pal.frame } else if major { pal.grid } else { pal.grid.gamma_multiply(0.35) };
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(if i == 0 { 1.0 } else { 0.5 }, c));
-        }
-    }
-    for j in lo.y.floor() as i32..=hi.y.ceil() as i32 {
-        let y = origin.y + j as f32 * se.zoom;
-        let major = j % GRID as i32 == 0;
-        if major || se.zoom >= 8.0 {
-            let c = if j == 0 { pal.frame } else if major { pal.grid } else { pal.grid.gamma_multiply(0.35) };
-            painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(if j == 0 { 1.0 } else { 0.5 }, c));
-        }
-    }
+    draw_grid(&painter, rect, origin, zoom, &pal);
     let ptr = resp.hover_pos().map(to_mm);
     let step = if se.tool == SymTool::Pin || matches!(se.hit, Some(Hit::Pin(_))) && se.tool == SymTool::Select { GRID } else { DRAW_SNAP };
     let snapped = ptr.map(|q| symlib::snap(q, step));
@@ -705,11 +720,7 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
         }
     }
     draw_handles(ui, se, u, &painter, &pal, to_screen, resp.hover_pos());
-    for (i, pin) in u.pins.iter().enumerate() {
-        let ink = if se.hit == Some(Hit::Pin(i)) { Ink::Selected } else { Ink::Pin };
-        d.circle(pin.pos, 0.7, 0.2, ink, false);
-        d.text(pin.pos + p(1.0, -0.9), &pin.label, 1.6, Anchor::Left, VAnchor::Middle, Ink::CrossRef);
-    }
+    draw_pins(&mut d, u, se.hit);
     // Previews
     let mut g = EguiDraw { painter: &painter, origin, zoom: se.zoom, pal: &pal, force: Some(Ink::Ghost), mirror: None, textures: None, links: Vec::new() };
     if let (Some(a), Some(q)) = (se.start, snapped) {
@@ -726,6 +737,81 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
     }
     if let Some(q) = ptr {
         painter.text(rect.left_top() + vec2(6.0, 6.0), egui::Align2::LEFT_TOP, format!("x {:.1}  y {:.1} mm", q.x, q.y), egui::FontId::monospace(11.0), pal.frame);
+    }
+    rect
+}
+
+fn draw_pins(d: &mut dyn Draw, u: &UserSymbol, selected: Option<Hit>) {
+    for (i, pin) in u.pins.iter().enumerate() {
+        let ink = if selected == Some(Hit::Pin(i)) { Ink::Selected } else { Ink::Pin };
+        d.circle(pin.pos, 0.7, 0.2, ink, false);
+        d.text(pin.pos + p(1.0, -0.9), &pin.label, 1.6, Anchor::Left, VAnchor::Middle, Ink::CrossRef);
+    }
+}
+
+fn fit_symbol(se: &mut SymbolEditor, u: &UserSymbol, painter: &egui::Painter, size: egui::Vec2) {
+    let mut draw = PreviewBounds { bounds: R::nothing(), painter };
+    render::draw_prims(&mut draw, &u.prims, &symbol_preview(u), Ink::Line);
+    draw_pins(&mut draw, u, None);
+    let b = draw.bounds;
+    if !b.is_valid() {
+        se.zoom = DEFAULT_ZOOM;
+        se.min_zoom = MIN_ZOOM;
+        se.pan = egui::Vec2::ZERO;
+        return;
+    }
+    let inner = size - egui::Vec2::splat(32.0);
+    se.zoom = (inner.x / b.width().max(1.0)).min(inner.y / b.height().max(1.0)).min(DEFAULT_ZOOM);
+    se.min_zoom = se.zoom.min(MIN_ZOOM);
+    let center = b.center();
+    se.pan = -vec2(center.x, center.y) * se.zoom;
+}
+
+/// Measures the same primitives and resolved text that the canvas draws.
+struct PreviewBounds<'a> {
+    bounds: R,
+    painter: &'a egui::Painter,
+}
+
+impl Draw for PreviewBounds<'_> {
+    fn line(&mut self, a: P, b: P, width: f32, ink: Ink, _: bool) {
+        self.poly(&[a, b], false, width, ink, false);
+    }
+
+    fn poly(&mut self, pts: &[P], _: bool, width: f32, _: Ink, _: bool) {
+        let mut b = R::nothing();
+        pts.iter().for_each(|q| b.extend(*q));
+        if b.is_valid() {
+            self.bounds.union(b.expand(width / 2.0));
+        }
+    }
+
+    fn circle(&mut self, c: P, r: f32, width: f32, _: Ink, _: bool) {
+        let d = r + width / 2.0;
+        self.bounds.union(R::from_points(c - p(d, d), c + p(d, d)));
+    }
+
+    fn text(&mut self, pos: P, text: &str, size: f32, h: Anchor, v: VAnchor, ink: Ink) {
+        self.styled_text(pos, text, &render::TextStyle::plain(size, h, v), ink);
+    }
+
+    fn styled_text(&mut self, pos: P, text: &str, style: &render::TextStyle, _: Ink) {
+        if text.is_empty() || style.size <= 0.0 {
+            return;
+        }
+        let scale = 8.0;
+        let galley = self.painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(style.size * scale * 1.25), egui::Color32::WHITE);
+        let size = galley.size() / scale;
+        let (w, h) = (size.x * style.width, size.y);
+        let x = match style.h { Anchor::Left => 0.0, Anchor::Center => -w / 2.0, Anchor::Right => -w };
+        let y = match style.v { VAnchor::Top => 0.0, VAnchor::Middle => -h / 2.0, VAnchor::Bottom => -h };
+        for q in [p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)] {
+            self.bounds.extend(pos + q.turned(style.angle));
+        }
+    }
+
+    fn image_quad(&mut self, _: &openecraft_core::model::ImageItem, corners: &[P; 4]) {
+        corners.iter().for_each(|q| self.bounds.extend(*q));
     }
 }
 
@@ -808,3 +894,6 @@ pub fn add_pin(se: &mut SymbolEditor, u: &mut UserSymbol, pos: P) {
         se.hit = Some(Hit::Pin(u.pins.len() - 1));
     }
 }
+
+#[cfg(test)]
+mod tests;
