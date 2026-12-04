@@ -52,6 +52,9 @@ grid, function such as main function, contact, terminal, PLC point), or copied f
 built-in symbol; they are stored in the project and exchanged as library files.
 Circular arcs in a symbol library retain their centre, radius, start angle and
 sweep. These values can be edited in the properties of a selected arc.
+With **Trim curve**, point at a stroke to preview the span between crossings, then
+click to remove it or keep it, according to the selected mode. A trimmed circle
+becomes an editable circular arc.
 A selected element shows **grips** like the shapes of a page: the corners and edge
 middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
 corner points of lines and polylines, four points on a circle for its radius. Its round
