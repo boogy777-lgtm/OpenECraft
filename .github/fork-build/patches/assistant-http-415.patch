@@ -1,0 +1,74 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boogy777-lgtm <boogy777@gmail.com>
+Date: Thu, 10 Dec 2026 07:52:52 +0500
+Subject: [PATCH] Fix assistant JSON requests rejected with HTTP 415
+
+Replace ehttp's default content type when the provider supplies one.
+Cover the DeepSeek chat request in a regression test.
+
+[skip ci]
+---
+ CHANGELOG.md                                  |  3 +++
+ crates/openecraft-panes/src/assistant.rs      |  4 ++++
+ .../openecraft-panes/src/assistant/tests.rs   | 19 +++++++++++++++++++
+ 3 files changed, 26 insertions(+)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 5649d40e44960108c726c9c237994f23b480cff5..f2f31c2dfbfecdd54ab6645df9376ca1be7b00c1 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,9 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
+ 
+ ## [0.1.6] - unreleased
+ 
++- **AI assistant:** JSON requests send one content type, preventing HTTP 415
++  responses from DeepSeek and other providers that use the first value.
++
+ - **Trim curve in the symbol editor**: point at a stroke and click to remove or keep
+   the indicated span. The same operation is available as `trim_symbol_curve` from
+   the command line and MCP.
+diff --git a/crates/openecraft-panes/src/assistant.rs b/crates/openecraft-panes/src/assistant.rs
+index 69d77a99b917bea6263e72963493ffac30cf7a2f..94a64dd6bc3f44174089df21e4d440dc1d2c791f 100644
+--- a/crates/openecraft-panes/src/assistant.rs
++++ b/crates/openecraft-panes/src/assistant.rs
+@@ -540,6 +540,10 @@ fn request(r: HttpRequest) -> ehttp::Request {
+         Method::Get => ehttp::Request::get(&r.url),
+         Method::Post => ehttp::Request::post(&r.url, r.body),
+     };
++    // ehttp adds text/plain to POSTs; appending JSON leaves the first value in place.
++    if r.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
++        req.headers.headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
++    }
+     for (k, v) in r.headers {
+         req.headers.insert(k, v);
+     }
+diff --git a/crates/openecraft-panes/src/assistant/tests.rs b/crates/openecraft-panes/src/assistant/tests.rs
+index 60bd3d2957a889fdfe197dd6c570f9c54302f401..028ccb8f7f4489543d0fc3b206a2d0fa707dede2 100644
+--- a/crates/openecraft-panes/src/assistant/tests.rs
++++ b/crates/openecraft-panes/src/assistant/tests.rs
+@@ -35,6 +35,25 @@ fn chats_are_kept_with_the_request_as_title() {
+     assert!(a.chats.is_empty() && a.agent.messages.is_empty());
+ }
+ 
++#[test]
++fn a_chat_request_sends_one_json_content_type() {
++    let mut provider = Provider::new(Kind::Custom, "deepseek");
++    provider.url = "https://api.deepseek.com".into();
++    provider.model = "deepseek-flash".into();
++    let sent = provider.chat_request("test-key", &openecraft_assistant::provider::Request {
++        model: &provider.model,
++        system: "",
++        tools: &[],
++        messages: &[],
++    });
++    let req = request(sent);
++    let content_types: Vec<_> = req.headers.headers.iter()
++        .filter(|(key, _)| key.eq_ignore_ascii_case("content-type"))
++        .map(|(_, value)| value.as_str())
++        .collect();
++    assert_eq!(content_types, ["application/json"]);
++}
++
+ #[test]
+ fn an_error_answer_ends_the_request_with_its_message() {
+     let mut a = Assistant::new(Settings::default());

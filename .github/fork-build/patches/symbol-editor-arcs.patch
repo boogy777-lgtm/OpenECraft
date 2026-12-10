@@ -1,0 +1,528 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boogy777-lgtm <boogy777@gmail.com>
+Date: Fri, 4 Dec 2026 12:50:42 +0500
+Subject: [PATCH] Support editable circular arcs in user symbols
+
+Keep the centre, radius and angles in the model and make the primitive
+available to the editor, rendering, transforms and format adapters.
+---
+ CHANGELOG.md                                  |  4 ++
+ crates/openecraft-base/src/geom.rs            | 65 +++++++++++++++++++
+ crates/openecraft-base/src/geom/tests.rs      |  9 +++
+ crates/openecraft-core/src/grips/symbol.rs    | 18 +++++
+ crates/openecraft-core/src/render.rs          |  4 ++
+ .../openecraft-core/src/render/pin_labels.rs  |  1 +
+ crates/openecraft-epr/src/epr/convert.rs      |  4 ++
+ .../src/catalog/editor/required.tsv           |  2 +
+ .../openecraft-i18n/src/catalog/editor/ru.tsv |  2 +
+ crates/openecraft-kicad/src/kicad/sym.rs      |  3 +
+ crates/openecraft-model/src/symbols.rs        |  2 +
+ crates/openecraft-model/src/symlib.rs         | 10 +++
+ crates/openecraft-model/src/symlib/ema.rs     |  5 ++
+ .../openecraft-model/src/symlib/front_view.rs |  8 +++
+ crates/openecraft-model/src/symlib/tests.rs   | 15 +++++
+ .../openecraft-panes/src/app/symbol_editor.rs | 22 ++++++-
+ docs/de/features/symbols.md                   |  2 +
+ docs/es/features/symbols.md                   |  2 +
+ docs/features/symbols.md                      |  2 +
+ docs/fr/features/symbols.md                   |  2 +
+ 20 files changed, 180 insertions(+), 2 deletions(-)
+ create mode 100644 crates/openecraft-model/src/symlib/tests.rs
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 1bef0a5ec64339476ba2e53b6e1f46825bb56e13..b71333536af8050b25e1892947338fc04ee8d507 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,10 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
+ 
+ ## [0.1.6] - unreleased
+ 
++- **Editable circular arcs in symbols**: symbol libraries can store a circular arc
++  with its centre, radius, start angle and sweep. The symbol editor can edit these
++  properties without turning the arc into a polyline.
++
+ - **Resizable symbol canvas**: the drawing fills the remaining space beside the
+   collapsible library and properties panes. Library buttons stack in a narrow pane and
+   pair up again when it widens. Selecting a symbol fits its drawing and labels to the
+diff --git a/crates/openecraft-base/src/geom.rs b/crates/openecraft-base/src/geom.rs
+index 79385d167ad70af366d7d3dbf107c92c59bc8a56..17f9046fc05889db4e5203b653741af10eeeabef 100644
+--- a/crates/openecraft-base/src/geom.rs
++++ b/crates/openecraft-base/src/geom.rs
+@@ -216,5 +216,70 @@ pub fn on_segment_interior(q: P, a: P, b: P) -> bool {
+     dist_to_segment(q, a, b) < 0.01
+ }
+ 
++/// A circular arc in millimetres and degrees. Like a turned point, its positive
++/// angles run counter-clockwise on the page. A full turn represents a circle.
++#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
++pub struct CircularArc {
++    pub c: P,
++    pub r: f32,
++    pub start: f32,
++    pub sweep: f32,
++}
++
++impl CircularArc {
++    pub fn point(self, t: f32) -> P {
++        self.c + p(self.r, 0.0).turned(self.start + self.sweep * t)
++    }
++
++    pub fn angle(self, q: P) -> f32 {
++        let d = q - self.c;
++        (-d.y).atan2(d.x).to_degrees()
++    }
++
++    /// Parameter of the ray towards `q`, even when it lies beyond the end.
++    pub fn parameter(self, q: P) -> f32 {
++        let delta = ((self.angle(q) - self.start) * self.sweep.signum()).rem_euclid(360.0);
++        let delta = if delta >= 360.0 - 0.00005 { 0.0 } else { delta };
++        delta / self.sweep.abs()
++    }
++
++    pub fn nearest_parameter(self, q: P) -> f32 {
++        let t = self.parameter(q);
++        if t <= 1.0 {
++            t
++        } else if q.dist(self.point(0.0)) <= q.dist(self.point(1.0)) {
++            0.0
++        } else {
++            1.0
++        }
++    }
++
++    pub fn distance(self, q: P) -> f32 {
++        q.dist(self.point(self.nearest_parameter(q)))
++    }
++
++    pub fn section(self, from: f32, to: f32) -> Self {
++        Self { start: (self.start + self.sweep * from).rem_euclid(360.0), sweep: self.sweep * (to - from), ..self }
++    }
++
++    pub fn bounds(self) -> R {
++        let mut bounds = R::from_points(self.point(0.0), self.point(1.0));
++        for axis in [p(self.r, 0.0), p(0.0, -self.r), p(-self.r, 0.0), p(0.0, self.r)] {
++            let q = self.c + axis;
++            if self.parameter(q) <= 1.0 {
++                bounds.extend(q);
++            }
++        }
++        bounds
++    }
++
++    /// Point sampling for drawing back ends that use polylines. The model stays an arc.
++    pub fn outline(self) -> Vec<P> {
++        let step = (1.0 - 0.01 / self.r.max(0.01)).acos().to_degrees() * 2.0;
++        let steps = ((self.sweep.abs() / step.min(5.0)).ceil() as usize).clamp(2, 4096);
++        (0..=steps).map(|i| self.point(i as f32 / steps as f32)).collect()
++    }
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/openecraft-base/src/geom/tests.rs b/crates/openecraft-base/src/geom/tests.rs
+index 67f1c546c9c740fd1b9733f5a941d588f6f3a395..fbba11d6804674591532ae1ee906e1e2c5b0af0c 100644
+--- a/crates/openecraft-base/src/geom/tests.rs
++++ b/crates/openecraft-base/src/geom/tests.rs
+@@ -1,5 +1,14 @@
+ use super::*;
+ 
++#[test]
++fn circular_arc_bounds_include_the_curve() {
++    let arc = CircularArc { c: p(2.0, -3.0), r: 8.0, start: 15.0, sweep: -240.0 };
++    let bounds = arc.bounds();
++    for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
++        assert!(bounds.contains(arc.point(t)));
++    }
++}
++
+ #[test]
+ fn rotate_quarter_turns() {
+     let top = p(0.0, -4.0);
+diff --git a/crates/openecraft-core/src/grips/symbol.rs b/crates/openecraft-core/src/grips/symbol.rs
+index 37c0337af779396d387ad02fd5fceb5a044b2249..a38fe6bb81f98fcfbf8da848fc847f16e0b34ee8 100644
+--- a/crates/openecraft-core/src/grips/symbol.rs
++++ b/crates/openecraft-core/src/grips/symbol.rs
+@@ -111,6 +111,7 @@ pub fn grips(prim: &Prim) -> Vec<(Grip, P)> {
+         Prim::Line { a, b, .. } => vec![(Grip::Point(0), *a), (Grip::Point(1), *b)],
+         Prim::Poly { pts, .. } | Prim::Path { pts, .. } => pts.iter().enumerate().map(|(i, q)| (Grip::Point(i), *q)).collect(),
+         Prim::Circle { c, r, .. } => [p(*r, 0.0), p(0.0, *r), p(-*r, 0.0), p(0.0, -*r)].into_iter().enumerate().map(|(i, d)| (Grip::Radius(i as u8), *c + d)).collect(),
++        Prim::Arc { arc, .. } => vec![(Grip::Point(0), arc.point(0.0)), (Grip::Radius(0), arc.point(0.5)), (Grip::Point(1), arc.point(1.0))],
+         _ => Vec::new(),
+     }
+ }
+@@ -147,6 +148,21 @@ pub fn drag(prim: &mut Prim, g: &Grab, to: P) {
+         (None, Grip::Point(_), Prim::Line { b, .. }) => *b = to,
+         (None, Grip::Point(i), Prim::Poly { pts, .. } | Prim::Path { pts, .. }) if i < pts.len() => pts[i] = to,
+         (None, Grip::Radius(_), Prim::Circle { c, r, .. }) => *r = c.dist(to).max(MIN_SIZE / 4.0),
++        (None, Grip::Radius(_), Prim::Arc { arc, .. }) => arc.r = arc.c.dist(to).max(MIN_SIZE / 4.0),
++        (None, Grip::Point(i), Prim::Arc { arc, .. }) => {
++            if arc.c == to {
++                return;
++            }
++            let angle = arc.angle(to);
++            let (start, end) = if i == 0 { (angle, arc.start + arc.sweep) } else { (arc.start, angle) };
++            let sign = arc.sweep.signum();
++            let sweep = ((end - start) * sign).rem_euclid(360.0);
++            if !(0.00005..360.0 - 0.00005).contains(&sweep) {
++                return;
++            }
++            arc.start = normal_angle(start);
++            arc.sweep = sign * sweep;
++        }
+         _ => return,
+     }
+     *prim = n;
+@@ -167,6 +183,7 @@ pub fn turn_handle(prim: &Prim) -> Option<(P, P)> {
+             r.is_valid().then(|| (r.center(), top(r)))
+         }
+         Prim::Circle { .. } | Prim::Image { .. } | Prim::PartPicture { .. } => None,
++        Prim::Arc { arc, .. } => Some((arc.c, top(arc.bounds()))),
+         Prim::Text { pos, size, angle, .. } | Prim::Field { pos, size, angle, .. } => Some((*pos, *pos + p(0.0, -1.5 * size.max(1.0)).turned(angle.unwrap_or_default()))),
+         Prim::PropertyBlock(b) => Some((b.pos, b.pos + p(0.0, -1.5 * b.size.max(1.0)).turned(b.angle))),
+     }
+@@ -202,6 +219,7 @@ pub fn turn(prim: &mut Prim, t: &Turning, deg: f32) {
+             *angle = (a != 0.0).then_some(a);
+         }
+         Prim::PropertyBlock(b) => b.angle = normal_angle(b.angle + deg),
++        Prim::Arc { arc, .. } => arc.start = normal_angle(arc.start + deg),
+         Prim::Circle { .. } => return,
+     }
+     *prim = n;
+diff --git a/crates/openecraft-core/src/render.rs b/crates/openecraft-core/src/render.rs
+index 1dd3943b761363c3b07479e5066cd5ee9eeab46e..3afd2b5970635bd9f2f6550d61508a46019c1cf7 100644
+--- a/crates/openecraft-core/src/render.rs
++++ b/crates/openecraft-core/src/render.rs
+@@ -669,6 +669,10 @@ fn draw_prims_resolved(d: &mut dyn Draw, prims: &[Prim], s: &SymbolInst, ink: In
+                 d.poly(&v, *closed, SYMBOL_W, ink, *fill);
+             }
+             Prim::Circle { c, r, fill, color } => d.circle(tf(*c), *r, SYMBOL_W, own(color, ink), *fill),
++            Prim::Arc { arc, color } => {
++                let points: Vec<_> = arc.outline().into_iter().map(tf).collect();
++                d.poly(&points, false, SYMBOL_W, own(color, ink), false);
++            }
+             Prim::Image { name, data, corners } => {
+                 let world = corners.map(tf);
+                 let image = ImageItem {
+diff --git a/crates/openecraft-core/src/render/pin_labels.rs b/crates/openecraft-core/src/render/pin_labels.rs
+index 669b09cf74726622b83b109a0cbb88111a970be7..3cad88ffb91e354c12454e1c4369943a70faa26e 100644
+--- a/crates/openecraft-core/src/render/pin_labels.rs
++++ b/crates/openecraft-core/src/render/pin_labels.rs
+@@ -121,6 +121,7 @@ impl Obstacles {
+                     }
+                 }
+                 Prim::Circle { c, r, fill, .. } => o.circles.push((w(*c), *r, *fill)),
++                Prim::Arc { arc, .. } => o.segments.extend(arc.outline().windows(2).map(|ab| (w(ab[0]), w(ab[1])))),
+                 Prim::Text { pos, text, size, .. } => o.boxes.push(text_box(w(*pos), text, *size, Anchor::Center, VAnchor::Middle)),
+                 Prim::Image { corners, .. } | Prim::PartPicture { corners, .. } => {
+                     let mut r = R::nothing();
+diff --git a/crates/openecraft-epr/src/epr/convert.rs b/crates/openecraft-epr/src/epr/convert.rs
+index d44de99c014229e05e84c90905b1de4c4c068676..af5391d81dd73fe2d19bcf9ed4ddbd63c6d50019 100644
+--- a/crates/openecraft-epr/src/epr/convert.rs
++++ b/crates/openecraft-epr/src/epr/convert.rs
+@@ -381,6 +381,10 @@ fn reach(prim: &Prim) -> Vec<P> {
+         Prim::Line { a, b, .. } => vec![*a, *b],
+         Prim::Poly { pts, .. } | Prim::Path { pts, .. } => pts.clone(),
+         Prim::Circle { c, r, .. } => vec![*c - p(*r, *r), *c + p(*r, *r)],
++        Prim::Arc { arc, .. } => {
++            let r = arc.bounds();
++            vec![r.min, r.max]
++        }
+         Prim::Text { pos, .. } => vec![*pos],
+         _ => Vec::new(),
+     }
+diff --git a/crates/openecraft-i18n/src/catalog/editor/required.tsv b/crates/openecraft-i18n/src/catalog/editor/required.tsv
+index d7f1ead8edfde3fea59d37848586985e6b58c882..67ce85124bb2a118c7100fa48ef474de6299bab2 100644
+--- a/crates/openecraft-i18n/src/catalog/editor/required.tsv
++++ b/crates/openecraft-i18n/src/catalog/editor/required.tsv
+@@ -3006,6 +3006,7 @@ Standoff height	Abstandshöhe	Hauteur d'entretoise	Altura del distanciador
+ Star a command in Plugin commands to pin it here	Einen Befehl in Plugin-Befehle mit dem Stern markieren, um ihn hier anzuheften	Marquez une commande d'une étoile dans Commandes de plugin pour l'épingler ici	Marque un comando con la estrella en Comandos de plugin para fijarlo aquí
+ Star: the first point refers to all, the others to it	Stern: der erste Punkt verweist auf alle, die anderen auf ihn	Étoile : le premier point renvoie à tous, les autres à lui	Estrella: el primer punto remite a todos, los demás a él
+ Start again when the page structure changes	Neu beginnen, wenn sich die Seitenstruktur ändert	Recommencer quand la structure de page change	Empezar de nuevo cuando cambia la estructura de página
++Start angle	Startwinkel	Angle de départ	Ángulo inicial
+ Start at	Beginnen bei	Commencer à	Empezar en
+ Start byte	Startbyte	Octet de départ	Byte inicial
+ Start of a move: Keep connections the other way round	Beginn einer Verschiebung: Verbindungen halten umgekehrt	Début d'un déplacement : Conserver les connexions inversé	Inicio de un movimiento: Mantener conexiones al revés
+@@ -3058,6 +3059,7 @@ Suggested texts	Vorgeschlagene Texte	Textes suggérés	Textos sugeridos
+ Sums the column in a row below the last row of the report	Summiert die Spalte in einer Zeile unter der letzten Zeile der Auswertung	Additionne la colonne dans une ligne sous la dernière ligne du rapport	Suma la columna en una fila bajo la última fila del informe
+ Supply and conditions	Einspeisung und Bedingungen	Alimentation et conditions	Alimentación y condiciones
+ Surge protection	Überspannungsschutz	Protection contre les surtensions	Protección contra sobretensiones
++Sweep angle	Öffnungswinkel	Angle de balayage	Ángulo de barrido
+ Swing frames out	Schwenkrahmen ausgeschwenkt	Cadres pivotants sortis	Bastidores pivotantes fuera
+ Swing the enclosure door open or shut (door devices and their wires move with it)	Gehäusetür auf- oder zuschwenken (Türgeräte und ihre Drähte schwenken mit)	Ouvrir ou fermer la porte de l'armoire (les appareils de porte et leurs fils pivotent avec elle)	Abrir o cerrar la puerta del armario (los equipos de la puerta y sus cables giran con ella)
+ Swing the enclosure door open or shut (door devices and their wires move with it); the angle is in the menu of a right click	Die Schranktür auf- oder zuschwenken (Türgeräte und ihre Drähte bewegen sich mit); der Winkel steht im Menü eines Rechtsklicks	Ouvrir ou fermer la porte de l'armoire (les appareils de porte et leurs fils suivent) ; l'angle est dans le menu du clic droit	Abrir o cerrar la puerta del armario (los aparatos de la puerta y sus hilos se mueven con ella); el ángulo está en el menú del clic derecho
+diff --git a/crates/openecraft-i18n/src/catalog/editor/ru.tsv b/crates/openecraft-i18n/src/catalog/editor/ru.tsv
+index 0fcff64782f5d499dc4573899564a8950ff1d73d..a189ea52f28fb3f047a958fdcad4e8182fe351ee 100644
+--- a/crates/openecraft-i18n/src/catalog/editor/ru.tsv
++++ b/crates/openecraft-i18n/src/catalog/editor/ru.tsv
+@@ -2467,6 +2467,7 @@ Standoff height	Высота стоек
+ Star a command in Plugin commands to pin it here	Отметьте команду звёздочкой в окне «Команды плагинов», чтобы закрепить её здесь
+ Star: the first point refers to all, the others to it	Звезда: первая точка ссылается на все, остальные – на неё
+ Start again when the page structure changes	Начинать заново при изменении структуры листов
++Start angle	Начальный угол
+ Start at	Начать с
+ Start byte	Начальный байт
+ Start of a move: Keep connections the other way round	Начало перемещения: «Сохранять соединения» наоборот
+@@ -2510,6 +2511,7 @@ Suggested texts	Предлагаемые тексты
+ Sums the column in a row below the last row of the report	Суммирует столбец в строке под последней строкой отчёта
+ Supply and conditions	Питание и условия
+ Surge protection	Защита от перенапряжений
++Sweep angle	Угол разворота
+ Swing frames out	Поворотные рамы выдвинуты
+ Swing the enclosure door open or shut (door devices and their wires move with it)	Открыть или закрыть дверь корпуса (устройства на двери и их провода поворачиваются вместе с ней)
+ Swing the enclosure door open or shut (door devices and their wires move with it); the angle is in the menu of a right click	Открыть или закрыть дверь шкафа (устройства на двери и их провода движутся вместе с ней); угол — в меню правого щелчка
+diff --git a/crates/openecraft-kicad/src/kicad/sym.rs b/crates/openecraft-kicad/src/kicad/sym.rs
+index 45fc9b20c5489c0b0fa0e58fd36a14f4223ff880..8cba1734e6d0f54f6087b0caf15509f7c300d774 100644
+--- a/crates/openecraft-kicad/src/kicad/sym.rs
++++ b/crates/openecraft-kicad/src/kicad/sym.rs
+@@ -108,6 +108,9 @@ fn symbol(out: &mut String, def: &SymbolDef, name: &str) {
+             Prim::Circle { c, r, fill: filled, .. } => {
+                 let _ = writeln!(out, "      (circle (center {}) (radius {}) {} {})", xy(*c), number(r * SCALE), stroke(0.0, false), fill(*filled));
+             }
++            Prim::Arc { arc, .. } => {
++                let _ = writeln!(out, "      (arc (start {}) (mid {}) (end {}) {} {})", xy(arc.point(0.0)), xy(arc.point(0.5)), xy(arc.point(1.0)), stroke(0.0, false), fill(false));
++            }
+             Prim::Text { pos, text, size, anchor, angle, .. } if !text.trim().is_empty() => {
+                 // Libraries of this version give the angle in tenths of a degree.
+                 let _ = writeln!(out, "      (text {} (at {} {}) (effects {}{}))", quote(text), xy(*pos), number(angle.unwrap_or(0.0) * 10.0), font((size / TEXT * FONT).max(0.8)), justify(*anchor));
+diff --git a/crates/openecraft-model/src/symbols.rs b/crates/openecraft-model/src/symbols.rs
+index 84dd8a17d257967010805b29ee3ec29415cfbd2c..770a11b0afd6a5d5308db4de878c8d35657f3a79 100644
+--- a/crates/openecraft-model/src/symbols.rs
++++ b/crates/openecraft-model/src/symbols.rs
+@@ -366,6 +366,7 @@ pub enum Prim {
+     /// Instance property drawn at this position (stays horizontal when rotated).
+     Field { kind: FieldKind, pos: P, size: f32, anchor: Anchor, #[serde(default, skip_serializing_if = "Option::is_none")] angle: Option<f32> },
+     PropertyBlock(PropertyBlock),
++    Arc { arc: crate::geom::CircularArc, #[serde(default, skip_serializing_if = "Option::is_none")] color: Option<[u8; 3]> },
+ }
+ 
+ fn is_empty_data(data: &openecraft_parts::Shared<String>) -> bool {
+@@ -800,6 +801,7 @@ pub fn bounds_of(prims: &[Prim], pins: impl Iterator<Item = P>) -> R {
+                 bounds.extend(p(c.x - r, c.y - r));
+                 bounds.extend(p(c.x + r, c.y + r));
+             }
++            Prim::Arc { arc, .. } => bounds.union(arc.bounds()),
+             Prim::Text { .. } | Prim::Field { .. } | Prim::PropertyBlock(_) => {}
+         }
+     }
+diff --git a/crates/openecraft-model/src/symlib.rs b/crates/openecraft-model/src/symlib.rs
+index 9df145d759c516b2a60610775afb6bf103eea1a8..b354a9337bc635480a3603720b53865e7e06b0af 100644
+--- a/crates/openecraft-model/src/symlib.rs
++++ b/crates/openecraft-model/src/symlib.rs
+@@ -72,6 +72,7 @@ pub fn scale_def(def: &SymbolDef, factor: f32, key: &str) -> SymbolDef {
+                 Prim::Path { pts: pts.iter().copied().map(q).collect(), closed: *closed, fill: *fill, color: *color, width: *width, dashed: *dashed }
+             }
+             Prim::Circle { c, r, fill, color } => Prim::Circle { c: q(*c), r: r * factor, fill: *fill, color: *color },
++            Prim::Arc { arc, color } => Prim::Arc { arc: crate::geom::CircularArc { c: q(arc.c), r: arc.r * factor, ..*arc }, color: *color },
+             Prim::Text { pos, text, size, anchor, angle, color } => Prim::Text { pos: q(*pos), text: text.clone(), size: *size, anchor: *anchor, angle: *angle, color: *color },
+             Prim::Field { kind, pos, size, anchor, angle } => Prim::Field { kind: *kind, pos: q(*pos), size: *size, anchor: *anchor, angle: *angle },
+             Prim::PropertyBlock(block) => Prim::PropertyBlock(symbols::PropertyBlock { pos: q(block.pos), ..block.clone() }),
+@@ -215,6 +216,10 @@ fn hash_prim(prim: &Prim, h: &mut impl Hasher) {
+             r.to_bits().hash(h);
+             fill.hash(h);
+         }
++        Prim::Arc { arc, color } => {
++            hash_point(arc.c, h);
++            (arc.r.to_bits(), arc.start.to_bits(), arc.sweep.to_bits(), color).hash(h);
++        }
+         Prim::Path {pts,closed,fill,color,width,dashed} => {
+             for point in pts {hash_point(*point,h);}
+             (closed,fill,color,width.to_bits(),dashed).hash(h);
+@@ -534,6 +539,7 @@ pub fn prim_distance(prim: &Prim, q: P) -> f32 {
+             let d = (q.dist(*c) - r).abs();
+             if *fill && q.dist(*c) <= *r { 0.0 } else { d }
+         }
++        Prim::Arc { arc, .. } => arc.distance(q),
+         Prim::Text { pos, text, size, anchor, angle, .. } => {
+             let (s,c) = angle.unwrap_or_default().to_radians().sin_cos();
+             let d = q - *pos;
+@@ -607,6 +613,7 @@ pub fn translate(prim: &mut Prim, d: P) {
+         }
+         Prim::Poly { pts, .. } | Prim::Path {pts,..} => pts.iter_mut().for_each(|q| *q = *q + d),
+         Prim::Circle { c, .. } => *c = *c + d,
++        Prim::Arc { arc, .. } => arc.c = arc.c + d,
+         Prim::Text { pos, .. } | Prim::Field { pos, .. } => *pos = *pos + d,
+         Prim::PropertyBlock(block) => block.pos = block.pos + d,
+     }
+@@ -640,3 +647,6 @@ pub fn next_pin_label(u: &UserSymbol) -> String {
+ pub fn snap(q: P, step: f32) -> P {
+     p((q.x / step).round() * step, (q.y / step).round() * step)
+ }
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/openecraft-model/src/symlib/ema.rs b/crates/openecraft-model/src/symlib/ema.rs
+index 255cae9345cc973f35b3e28b7aaab7161b9bfd17..e7e3bcb52ade336daafcc2a8a7499fae673b1865 100644
+--- a/crates/openecraft-model/src/symlib/ema.rs
++++ b/crates/openecraft-model/src/symlib/ema.rs
+@@ -404,6 +404,11 @@ impl Reader<'_> {
+                     dashed: false,
+                     color: *color,
+                 },
++                // An EMA frame can scale a circle differently along its two axes.
++                Prim::Arc { arc, color } => Prim::Path {
++                    pts: arc.outline().into_iter().map(pt).collect(),
++                    closed: false, fill: false, width: 0.25, dashed: false, color: *color,
++                },
+                 Prim::Path { pts, closed, fill, width, color, dashed } => Prim::Path {
+                     pts: pts.iter().copied().map(pt).collect(),
+                     closed: *closed,
+diff --git a/crates/openecraft-model/src/symlib/front_view.rs b/crates/openecraft-model/src/symlib/front_view.rs
+index 7b29419c8d552ff1e5797d42a75f52e9ebf62b8b..919d0cc4d81d08f96f80b7c189a16cae60fd400e 100644
+--- a/crates/openecraft-model/src/symlib/front_view.rs
++++ b/crates/openecraft-model/src/symlib/front_view.rs
+@@ -67,6 +67,11 @@ fn fit(symbol: &UserSymbol, width: f32, height: f32) -> Option<Model2d> {
+                 include(*c - p(*r, *r));
+                 include(*c + p(*r, *r));
+             }
++            Prim::Arc { arc, .. } => {
++                let r = arc.bounds();
++                include(r.min);
++                include(r.max);
++            }
+             Prim::Text { .. } | Prim::Field { .. } | Prim::PropertyBlock(_) => {}
+         }
+     }
+@@ -90,6 +95,9 @@ fn fit(symbol: &UserSymbol, width: f32, height: f32) -> Option<Model2d> {
+                     Prim2d::Polyline { pts: pts.iter().copied().map(point).collect(), closed: *closed, fill: *fill }
+                 }
+                 Prim::Circle { c, r, fill, .. } => Prim2d::Circle { c: point(*c), r: r * scale, fill: *fill },
++                Prim::Arc { arc, .. } => Prim2d::Polyline {
++                    pts: arc.outline().into_iter().map(point).collect(), closed: false, fill: false,
++                },
+                 Prim::Text { pos, text, size, .. } if r.contains(*pos) => Prim2d::Text { pos: point(*pos), text: text.clone(), size: size * scale },
+                 _ => return None,
+             })
+diff --git a/crates/openecraft-model/src/symlib/tests.rs b/crates/openecraft-model/src/symlib/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..3aa95fd968058598e06b7d6e5764c82e6cc7407b
+--- /dev/null
++++ b/crates/openecraft-model/src/symlib/tests.rs
+@@ -0,0 +1,15 @@
++use super::*;
++use crate::geom::CircularArc;
++
++#[test]
++fn circular_arcs_keep_their_geometry_in_a_symbol_library_round_trip() {
++    let arc = CircularArc { c: p(2.0, -3.0), r: 8.0, start: 15.0, sweep: -240.0 };
++    let library = SymbolLibrary {
++        symbols: vec![UserSymbol {
++            prims: vec![Prim::Arc { arc, color: Some([10, 20, 30]) }],
++            ..Default::default()
++        }],
++    };
++    let decoded: SymbolLibrary = serde_json::from_slice(&serde_json::to_vec(&library).unwrap()).unwrap();
++    assert_eq!(decoded.symbols[0].prims, library.symbols[0].prims);
++}
+diff --git a/crates/openecraft-panes/src/app/symbol_editor.rs b/crates/openecraft-panes/src/app/symbol_editor.rs
+index 9a796666267e631c80ae0dd594c90a1ed893bc24..8bba3f16abdc798af880d577d8bacd400f5025da 100644
+--- a/crates/openecraft-panes/src/app/symbol_editor.rs
++++ b/crates/openecraft-panes/src/app/symbol_editor.rs
+@@ -4,7 +4,7 @@
+ use openecraft_ui::icons::{self, Icon};
+ use openecraft_i18n::{tr, tr_const, tr_fmt};
+ use crate::editor::{EguiDraw, Palette};
+-use openecraft_core::geom::{p, P, R, GRID};
++use openecraft_core::geom::{p, CircularArc, P, R, GRID};
+ use openecraft_core::grips::symbol as symbol_grips;
+ use openecraft_core::letter_codes;
+ use openecraft_core::model::SymbolInst;
+@@ -340,6 +340,7 @@ pub fn element_properties(ui: &mut egui::Ui, prj: &Project, se: &mut SymbolEdito
+                 Prim::Line { .. } => tr("Line"),
+                 Prim::Poly { .. } | Prim::Path {..} => tr("Polyline / rectangle"),
+                 Prim::Circle { .. } => tr("Circle"),
++                Prim::Arc { .. } => tr("Arc"),
+                 Prim::Text { .. } => tr("Text"),
+                 Prim::Field { .. } => tr("Field"),
+                 Prim::PropertyBlock(_) => tr("Attribute block"),
+@@ -382,6 +383,7 @@ pub fn element_properties(ui: &mut egui::Ui, prj: &Project, se: &mut SymbolEdito
+                     ui.checkbox(fill, "");
+                     ui.end_row();
+                 }
++                Prim::Arc { arc, .. } => arc_properties(ui, arc),
+                 Prim::Text { pos, text, size, anchor, .. } => {
+                     ui.label(tr("Text"));
+                     ui.text_edit_singleline(text);
+@@ -427,7 +429,7 @@ pub fn element_properties(ui: &mut egui::Ui, prj: &Project, se: &mut SymbolEdito
+                         }
+                     });
+                 }
+-                Prim::Circle { color,.. } => super::drawing_ui::color_field(ui,color),
++                Prim::Circle { color,.. } | Prim::Arc { color, .. } => super::drawing_ui::color_field(ui,color),
+                 Prim::PropertyBlock(block) => super::drawing_ui::color_field(ui, &mut block.color),
+                 _ => (),
+             }
+@@ -443,6 +445,22 @@ pub fn element_properties(ui: &mut egui::Ui, prj: &Project, se: &mut SymbolEdito
+     if choose { Some(Action::FallbackImage) } else { format.map(Action::EditFormat) }
+ }
+ 
++fn arc_properties(ui: &mut egui::Ui, arc: &mut CircularArc) {
++    point_edit(ui, tr("Centre"), &mut arc.c, 0.1);
++    ui.label(tr("Radius"));
++    ui.add(egui::DragValue::new(&mut arc.r).speed(0.1).range(0.001..=1000.0).clamp_existing_to_range(false));
++    ui.end_row();
++    ui.label(tr("Start angle"));
++    ui.add(egui::DragValue::new(&mut arc.start).speed(0.5).range(-360.0..=360.0).clamp_existing_to_range(false));
++    ui.end_row();
++    ui.label(tr("Sweep angle"));
++    let mut sweep = arc.sweep;
++    if ui.add(egui::DragValue::new(&mut sweep).speed(0.5).range(-359.9999..=359.9999).clamp_existing_to_range(false)).changed() && sweep != 0.0 {
++        arc.sweep = sweep;
++    }
++    ui.end_row();
++}
++
+ /// Which part's picture a part picture shows and the image drawn when the part has
+ /// none; gives whether that image is to be chosen.
+ pub fn part_picture_properties(ui: &mut egui::Ui, source: &mut PictureSource, name: &mut String, data: &mut openecraft_parts::Shared<String>) -> bool {
+diff --git a/docs/de/features/symbols.md b/docs/de/features/symbols.md
+index 3f45e788e551ab5962fb686e9c4cc6297c17d3c0..107c50cb9b1f00dd200c2a2a95e47a079b13decc 100644
+--- a/docs/de/features/symbols.md
++++ b/docs/de/features/symbols.md
+@@ -71,6 +71,8 @@ Sie einen Trenner, um die Breite zu ändern, oder blenden Sie die Bereiche mit d
+ Schaltflächen über der Zeichenfläche aus. Beim Auswählen eines Symbols werden seine
+ Grafik, Beschriftungen und Anschlusspunkte eingepasst. Mit **Einpassen** kehren Sie
+ nach dem Zoomen oder Verschieben zur Gesamtansicht zurück.
++Kreisbögen in einer Symbolbibliothek behalten Mittelpunkt, Radius, Start- und
++Öffnungswinkel. Diese Werte lassen sich in den Eigenschaften des ausgewählten Bogens ändern.
+ Ein ausgewähltes Element zeigt **Griffe** wie die Formen einer Seite: die Ecken und
+ Kantenmitten von Rechtecken, die Ecken von Bildern (das Seitenverhältnis bleibt), die
+ Enden und Eckpunkte von Linien und Polylinien, vier Punkte eines Kreises für seinen
+diff --git a/docs/es/features/symbols.md b/docs/es/features/symbols.md
+index 2a0cb03eaa525fedd5eb02225e067dd022c028d2..01b7f91c5742b70ca37f3b0c891753138ea5a659 100644
+--- a/docs/es/features/symbols.md
++++ b/docs/es/features/symbols.md
+@@ -75,6 +75,8 @@ un separador para cambiar el ancho del panel o use los botones sobre el lienzo p
+ ocultarlo. Al seleccionar un símbolo, su dibujo, sus rótulos y sus puntos de conexión
+ se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampliar o
+ desplazar el dibujo.
++Los arcos circulares de una biblioteca de símbolos conservan el centro, el radio, el
++ángulo inicial y el ángulo de barrido. Estos valores se editan en las propiedades del arco seleccionado.
+ Un elemento seleccionado muestra **tiradores** como las formas de una página: las
+ esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
+ imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y
+diff --git a/docs/features/symbols.md b/docs/features/symbols.md
+index f7341a3598fa3b7d4dd1577e7f6272b420979b02..eacc44a76610acaa2f652e7094f21f018db95a9c 100644
+--- a/docs/features/symbols.md
++++ b/docs/features/symbols.md
+@@ -63,6 +63,8 @@ The canvas fills the space between the **Library** and **Properties** panes. Dra
+ divider to resize its pane, or use the buttons above the canvas to hide either pane.
+ Selecting a symbol fits its graphics, labels and connection points to the canvas.
+ Use **Fit** to restore the full view after zooming or panning.
++Circular arcs in a symbol library retain their centre, radius, start angle and
++sweep. These values can be edited in the properties of a selected arc.
+ A selected element shows **grips** like the shapes of a page: the corners and edge
+ middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
+ corner points of lines and polylines, four points on a circle for its radius. Its round
+diff --git a/docs/fr/features/symbols.md b/docs/fr/features/symbols.md
+index a7cbf93842e7897e142b279db221d7fa82e89379..de783940ecf86359c83157fb38ee240909138f2e 100644
+--- a/docs/fr/features/symbols.md
++++ b/docs/fr/features/symbols.md
+@@ -76,6 +76,8 @@ Faites glisser un séparateur pour redimensionner son volet ou utilisez les bout
+ au-dessus du dessin pour masquer l'un des volets. La sélection d'un symbole ajuste à
+ la vue son dessin, ses libellés et ses points de connexion. Cliquez sur **Ajuster**
+ pour retrouver la vue d'ensemble après un zoom ou un déplacement.
++Les arcs de cercle d'une bibliothèque de symboles conservent leur centre, leur rayon,
++leur angle de départ et leur angle de balayage. Ces valeurs se modifient dans les propriétés de l'arc sélectionné.
+ Un élément sélectionné montre des **poignées** comme les formes d'une page : les coins et
+ milieux des bords des rectangles, les coins des images (le rapport d'aspect est
+ conservé), les extrémités et sommets des lignes et polylignes, quatre points d'un cercle

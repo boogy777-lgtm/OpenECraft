@@ -5,18 +5,16 @@ checks upstream `nilres/OpenECraft:master` daily at 03:41 UTC. **Run workflow**
 on the fork's `master` to build immediately. Leave `upstream_sha` empty for the
 current upstream head, or enter a full SHA from its history.
 
-The workflow takes the ordered stack from [`overlays.json`](overlays.json),
-which pins the reviewed ports of PRs #461, #463 and #464 (arcs before trim),
-followed by the assistant's HTTP 415 fix. A final build-check commit keeps the
-existing clamping behavior explicit in the upstream move/copy dialogs and
-cleans up the symbol editor port. Upstream and the overlay branch are fetched
-read-only. Work happens in a new checkout; it does not change either
-repository or the existing PR branches.
+The workflow reads [`overlays.json`](overlays.json) and applies the files in
+[`patches/`](patches/) in order with `git am --3way`. The three symbol-editor
+features are separate patches (arcs before trim). The assistant HTTP 415 fix
+and upstream build-check fixes have their own files. The build fetches
+only upstream `master`; the patches come from the workflow's fork checkout.
 
 An installer is available in **Artifacts** on a successful run. The ZIP
 contains the Windows x64 setup, `SHA256SUMS` and `fork-build.json` with the
-upstream, overlay and built commit IDs. Scheduled runs skip a candidate if
-an installer for the same source and workflow revision is still available.
+upstream and built commit IDs and the SHA-256 of every applied patch. Scheduled
+runs skip a candidate if an installer for the same build is still available.
 The installer is unsigned and uses the original OpenECraft installation
 identity.
 
@@ -30,16 +28,21 @@ failed step. In a clone of the fork, reproduce the candidate:
 python .github/fork-build/replay.py candidate fork-build.json --upstream-sha <upstream-sha>
 ```
 
-The script needs Git 2.45 or newer and Python 3. It leaves the candidate
-checkout at the conflict. Give the LLM the report, the failed test or conflict,
-and the original PR links in `overlays.json`. Ask it to preserve the feature,
-adapt it to the new code, and run the affected tests first. The assistant
-regression is `a_chat_request_sends_one_json_content_type`; it uses no real key.
+The script needs Git and Python 3. It leaves the candidate checkout at the
+failed patch. Give the LLM the report, the affected patch and the failed test
+or conflict. The [symbol editor request](symbol-editor-issue.md) records the
+intended behavior of those features. The assistant regression is
+`a_chat_request_sends_one_json_content_type`; it uses no real key.
 
-Review the diff, run the checks in `windows/action.yml`, and push the revised
-linear stack to a **new** `fork/overlays/…` branch on the fork. Update `ref` and
-the ordered commit IDs in `overlays.json` on the fork's `master`, then dispatch
-the workflow for that upstream SHA. Keep prior overlay branches so older runs
-can be reconstructed from their recorded pipeline and upstream SHAs. If a
-change is already in upstream, confirm its behavior before removing the
-overlay from the stack.
+After resolving a conflict, stage the fix and use `git am --continue` in the
+candidate checkout. Replay the remaining patch files in manifest order, then
+review the diff and run the checks in `windows/action.yml`. Regenerate each
+changed patch from its reviewed commit (run this in Git Bash):
+
+```shell
+git format-patch -1 <overlay-commit> --stdout --full-index --binary --no-signature --zero-commit > <patch-file>
+```
+
+Update the patch files and `base` in `overlays.json` on the fork's `master`,
+then dispatch the workflow for that upstream SHA. If upstream already provides
+a feature, confirm its behavior before dropping its file from the manifest.

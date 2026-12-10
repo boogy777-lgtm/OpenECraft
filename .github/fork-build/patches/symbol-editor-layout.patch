@@ -1,0 +1,976 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boogy777-lgtm <boogy777@gmail.com>
+Date: Fri, 4 Dec 2026 12:05:58 +0500
+Subject: [PATCH] Make the symbol editor canvas fill the available space
+
+Give the canvas the remaining space between resizable panes, keep library
+controls accessible, and fit drawings and pin labels when selecting a symbol.
+---
+ CHANGELOG.md                                  |   5 +
+ .../openecraft-panes/src/app/symbol_editor.rs | 175 +++++++++---
+ .../src/app/symbol_editor/tests.rs            |  73 +++++
+ docs/de/features/symbols.md                   |   5 +
+ docs/es/features/symbols.md                   |   5 +
+ docs/features/symbols.md                      |   4 +
+ docs/fr/features/symbols.md                   |   5 +
+ openecraft/src/app.rs                         |   1 +
+ openecraft/src/app/symbol_editor.rs           | 264 ++++++++++++------
+ openecraft/src/app/symbol_editor/tests.rs     | 157 ++++++++++-
+ 10 files changed, 548 insertions(+), 146 deletions(-)
+ create mode 100644 crates/openecraft-panes/src/app/symbol_editor/tests.rs
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index a6d646de6405010419b1aeed0650ec9e4c7cbfc5..1bef0a5ec64339476ba2e53b6e1f46825bb56e13 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,11 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
+ 
+ ## [0.1.6] - unreleased
+ 
++- **Resizable symbol canvas**: the drawing fills the remaining space beside the
++  collapsible library and properties panes. Library buttons stack in a narrow pane and
++  pair up again when it widens. Selecting a symbol fits its drawing and labels to the
++  canvas; *Fit* brings them into view again.
++
+ - **The editor no longer freezes while it analyses an edit:** after an edit the netlists, wiring and device index of the project are built on a thread beside the window, and an edit during the build stops it and starts it again for the newest state. Until it is done the views show the analysis before (after a move or a text edit), or stay empty where pages, devices or wires were added or deleted; the status bar shows "Checking the project" meanwhile. Report tables are made beside the window too. Commands that write from the analysis (number wires, import a table, take over cable lengths, connection definitions, integration exports and imports) build it first.
+ - **The editor no longer freezes while checking:** after an edit the project check runs on a thread beside the window and the status bar shows "Checking the project" until it ends; the list of messages keeps the earlier results meanwhile. A new edit stops a check that is still running and starts it again for the newest state.
+ - **Block properties:** a property definition can have a format (the format language) that computes its value
+diff --git a/crates/openecraft-panes/src/app/symbol_editor.rs b/crates/openecraft-panes/src/app/symbol_editor.rs
+index cfe26727b1215bce0faf9ee5d68082f32fcd6365..9a796666267e631c80ae0dd594c90a1ed893bc24 100644
+--- a/crates/openecraft-panes/src/app/symbol_editor.rs
++++ b/crates/openecraft-panes/src/app/symbol_editor.rs
+@@ -4,18 +4,21 @@
+ use openecraft_ui::icons::{self, Icon};
+ use openecraft_i18n::{tr, tr_const, tr_fmt};
+ use crate::editor::{EguiDraw, Palette};
+-use openecraft_core::geom::{p, P, GRID};
++use openecraft_core::geom::{p, P, R, GRID};
+ use openecraft_core::grips::symbol as symbol_grips;
+ use openecraft_core::letter_codes;
+ use openecraft_core::model::SymbolInst;
+ use openecraft_core::model::Project;
+ use openecraft_core::properties::{self, ObjectClass};
+ use openecraft_core::render::{self, Draw, Ink, VAnchor};
+-use openecraft_core::symbols::{self, Anchor, BlockAlign, BlockRow, FieldKind, Func, PictureSource, PlcPoint, Prim, PropertyBlock};
++use openecraft_core::symbols::{Anchor, BlockAlign, BlockRow, FieldKind, Func, PictureSource, PlcPoint, Prim, PropertyBlock};
+ use openecraft_core::symlib::{self, Hit, UserPin, UserSymbol, DRAW_SNAP};
+ use crate::handles::{Handle, Handles, Turn};
+ use egui::{pos2, vec2, Key, PointerButton, Pos2, RichText, Sense, Stroke};
+ 
++const DEFAULT_ZOOM: f32 = 12.0;
++const MIN_ZOOM: f32 = 0.1;
++
+ #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub enum SymTool {
+     #[default]
+@@ -50,39 +53,43 @@ pub struct SymbolEditor {
+     pub open: bool,
+     /// Key of the edited symbol.
+     pub sel: Option<String>,
++    pub show_library: bool,
++    pub show_properties: bool,
++    pub fit_pending: bool,
+     pub tool: SymTool,
+-    pub start: Option<P>,
+-    pub hit: Option<Hit>,
++    start: Option<P>,
++    hit: Option<Hit>,
+     /// Pointer position of the running drag (symbol coordinates, snapped).
+-    pub drag: Option<P>,
++    drag: Option<P>,
+     /// The grip of the selected element being dragged and the grid point it was last
+     /// dragged to.
+-    pub grip: Option<(symbol_grips::Grab, Option<P>)>,
++    grip: Option<(symbol_grips::Grab, Option<P>)>,
+     /// The selected element being turned.
+-    pub turning: Option<(symbol_grips::Turning, Turn)>,
++    turning: Option<(symbol_grips::Turning, Turn)>,
+     pub text: String,
+     /// Pixels per millimetre.
+     pub zoom: f32,
++    /// A fit can require less than the usual minimum; wheel steps share this limit.
++    min_zoom: f32,
+     /// Where the symbol origin lies from the middle of the canvas, in pixels.
+     pub pan: egui::Vec2,
+ }
+ 
+ impl Default for SymbolEditor {
+     fn default() -> Self {
+-        SymbolEditor { open: false, sel: None, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: 12.0, pan: egui::Vec2::ZERO }
++        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
+     }
+ }
+ 
+-/// Size of the drawing canvas in pixels.
+-pub const CANVAS: egui::Vec2 = vec2(400.0, 340.0);
+-
+ impl SymbolEditor {
+-    /// Zooms and pans the canvas so that the symbol `u` fills most of it.
+-    pub fn fit(&mut self, u: &UserSymbol) {
+-        let b = symbols::bounds_of(&u.prims, u.pins.iter().map(|pin| pin.pos));
+-        let (w, h) = (b.max.x - b.min.x, b.max.y - b.min.y);
+-        self.zoom = (CANVAS.x * 0.8 / w.max(1.0)).min(CANVAS.y * 0.8 / h.max(1.0)).clamp(3.0, 60.0);
+-        self.pan = -vec2(b.min.x + b.max.x, b.min.y + b.max.y) * 0.5 * self.zoom;
++    pub fn select_symbol(&mut self, key: Option<String>) {
++        if self.sel != key {
++            self.sel = key;
++            self.hit = None;
++            self.start = None;
++            self.stop_drag();
++            self.fit_pending = true;
++        }
+     }
+ 
+     /// True while a drag is running (the symbol is registered when it ends).
+@@ -579,7 +586,7 @@ pub fn navigate(ui: &egui::Ui, se: &mut SymbolEditor, resp: &egui::Response) ->
+     }
+     if let (true, Some(at)) = (gesture.zooms(), gesture.at) {
+         let before = (at - resp.rect.center() - se.pan) / se.zoom;
+-        se.zoom = (se.zoom * gesture.zoom).clamp(3.0, 60.0);
++        se.zoom = (se.zoom * gesture.zoom).clamp(se.min_zoom, 60.0);
+         se.pan = at - resp.rect.center() - before * se.zoom;
+     }
+     let navigating = gesture.touch || (panning && resp.dragged_by(PointerButton::Primary));
+@@ -600,35 +607,43 @@ pub fn handles(se: &SymbolEditor, u: &UserSymbol, to_screen: impl Fn(P) -> Pos2)
+     Handles::new(symbol_grips::grips(prim), turn, symbol_grips::frame(prim).map_or(0.0, |f| f.angle), to_screen)
+ }
+ 
+-pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
++fn draw_grid(painter: &egui::Painter, rect: egui::Rect, origin: Pos2, zoom: f32, pal: &Palette) {
++    // At low zoom, draw a subset of the major grid that is still distinguishable.
++    let step = if zoom >= 8.0 { 1 } else { GRID as i32 * (4.0 / (zoom * GRID)).ceil().max(1.0) as i32 };
++    let spacing = step as f32 * zoom;
++    for axis in [0, 1] {
++        let lo = ((rect.min[axis] - origin[axis]) / spacing).ceil() as i32;
++        let hi = ((rect.max[axis] - origin[axis]) / spacing).floor() as i32;
++        for i in lo..=hi {
++            let mut a = rect.min;
++            let mut b = rect.max;
++            a[axis] = origin[axis] + i as f32 * spacing;
++            b[axis] = a[axis];
++            let color = if i == 0 { pal.frame } else if step != 1 || i % GRID as i32 == 0 { pal.grid } else { pal.grid.gamma_multiply(0.35) };
++            painter.line_segment([a, b], Stroke::new(if i == 0 { 1.0 } else { 0.5 }, color));
++        }
++    }
++}
++
++pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> egui::Rect {
+     let pal = Palette::new(ui.visuals().dark_mode);
+-    let (resp, painter) = ui.allocate_painter(CANVAS, Sense::click_and_drag());
++    let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+     let rect = resp.rect;
++    if rect.width() < 1.0 || rect.height() < 1.0 {
++        return rect;
++    }
+     painter.rect_filled(rect, 4.0, pal.paper);
++    if se.fit_pending && rect.width() >= 64.0 && rect.height() >= 64.0 {
++        fit_symbol(se, u, &painter, rect.size());
++        se.fit_pending = false;
++    }
+     let navigating = navigate(ui, se, &resp);
+     let origin = rect.center() + se.pan;
+     let zoom = se.zoom;
+     let to_mm = move |s: egui::Pos2| p((s.x - origin.x) / zoom, (s.y - origin.y) / zoom);
+     let to_screen = move |q: P| pos2(origin.x + q.x * zoom, origin.y + q.y * zoom);
+-    // Grid: millimetres and the 4 mm connection grid.
+     let painter = painter.with_clip_rect(rect);
+-    let (lo, hi) = ((rect.min - origin) / se.zoom, (rect.max - origin) / se.zoom);
+-    for i in lo.x.floor() as i32..=hi.x.ceil() as i32 {
+-        let x = origin.x + i as f32 * se.zoom;
+-        let major = i % GRID as i32 == 0;
+-        if major || se.zoom >= 8.0 {
+-            let c = if i == 0 { pal.frame } else if major { pal.grid } else { pal.grid.gamma_multiply(0.35) };
+-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(if i == 0 { 1.0 } else { 0.5 }, c));
+-        }
+-    }
+-    for j in lo.y.floor() as i32..=hi.y.ceil() as i32 {
+-        let y = origin.y + j as f32 * se.zoom;
+-        let major = j % GRID as i32 == 0;
+-        if major || se.zoom >= 8.0 {
+-            let c = if j == 0 { pal.frame } else if major { pal.grid } else { pal.grid.gamma_multiply(0.35) };
+-            painter.line_segment([pos2(rect.left(), y), pos2(rect.right(), y)], Stroke::new(if j == 0 { 1.0 } else { 0.5 }, c));
+-        }
+-    }
++    draw_grid(&painter, rect, origin, zoom, &pal);
+     let ptr = resp.hover_pos().map(to_mm);
+     let step = if se.tool == SymTool::Pin || matches!(se.hit, Some(Hit::Pin(_))) && se.tool == SymTool::Select { GRID } else { DRAW_SNAP };
+     let snapped = ptr.map(|q| symlib::snap(q, step));
+@@ -705,11 +720,7 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
+         }
+     }
+     draw_handles(ui, se, u, &painter, &pal, to_screen, resp.hover_pos());
+-    for (i, pin) in u.pins.iter().enumerate() {
+-        let ink = if se.hit == Some(Hit::Pin(i)) { Ink::Selected } else { Ink::Pin };
+-        d.circle(pin.pos, 0.7, 0.2, ink, false);
+-        d.text(pin.pos + p(1.0, -0.9), &pin.label, 1.6, Anchor::Left, VAnchor::Middle, Ink::CrossRef);
+-    }
++    draw_pins(&mut d, u, se.hit);
+     // Previews
+     let mut g = EguiDraw { painter: &painter, origin, zoom: se.zoom, pal: &pal, force: Some(Ink::Ghost), mirror: None, textures: None, links: Vec::new() };
+     if let (Some(a), Some(q)) = (se.start, snapped) {
+@@ -727,6 +738,81 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) {
+     if let Some(q) = ptr {
+         painter.text(rect.left_top() + vec2(6.0, 6.0), egui::Align2::LEFT_TOP, format!("x {:.1}  y {:.1} mm", q.x, q.y), egui::FontId::monospace(11.0), pal.frame);
+     }
++    rect
++}
++
++fn draw_pins(d: &mut dyn Draw, u: &UserSymbol, selected: Option<Hit>) {
++    for (i, pin) in u.pins.iter().enumerate() {
++        let ink = if selected == Some(Hit::Pin(i)) { Ink::Selected } else { Ink::Pin };
++        d.circle(pin.pos, 0.7, 0.2, ink, false);
++        d.text(pin.pos + p(1.0, -0.9), &pin.label, 1.6, Anchor::Left, VAnchor::Middle, Ink::CrossRef);
++    }
++}
++
++fn fit_symbol(se: &mut SymbolEditor, u: &UserSymbol, painter: &egui::Painter, size: egui::Vec2) {
++    let mut draw = PreviewBounds { bounds: R::nothing(), painter };
++    render::draw_prims(&mut draw, &u.prims, &symbol_preview(u), Ink::Line);
++    draw_pins(&mut draw, u, None);
++    let b = draw.bounds;
++    if !b.is_valid() {
++        se.zoom = DEFAULT_ZOOM;
++        se.min_zoom = MIN_ZOOM;
++        se.pan = egui::Vec2::ZERO;
++        return;
++    }
++    let inner = size - egui::Vec2::splat(32.0);
++    se.zoom = (inner.x / b.width().max(1.0)).min(inner.y / b.height().max(1.0)).min(DEFAULT_ZOOM);
++    se.min_zoom = se.zoom.min(MIN_ZOOM);
++    let center = b.center();
++    se.pan = -vec2(center.x, center.y) * se.zoom;
++}
++
++/// Measures the same primitives and resolved text that the canvas draws.
++struct PreviewBounds<'a> {
++    bounds: R,
++    painter: &'a egui::Painter,
++}
++
++impl Draw for PreviewBounds<'_> {
++    fn line(&mut self, a: P, b: P, width: f32, ink: Ink, _: bool) {
++        self.poly(&[a, b], false, width, ink, false);
++    }
++
++    fn poly(&mut self, pts: &[P], _: bool, width: f32, _: Ink, _: bool) {
++        let mut b = R::nothing();
++        pts.iter().for_each(|q| b.extend(*q));
++        if b.is_valid() {
++            self.bounds.union(b.expand(width / 2.0));
++        }
++    }
++
++    fn circle(&mut self, c: P, r: f32, width: f32, _: Ink, _: bool) {
++        let d = r + width / 2.0;
++        self.bounds.union(R::from_points(c - p(d, d), c + p(d, d)));
++    }
++
++    fn text(&mut self, pos: P, text: &str, size: f32, h: Anchor, v: VAnchor, ink: Ink) {
++        self.styled_text(pos, text, &render::TextStyle::plain(size, h, v), ink);
++    }
++
++    fn styled_text(&mut self, pos: P, text: &str, style: &render::TextStyle, _: Ink) {
++        if text.is_empty() || style.size <= 0.0 {
++            return;
++        }
++        let scale = 8.0;
++        let galley = self.painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(style.size * scale * 1.25), egui::Color32::WHITE);
++        let size = galley.size() / scale;
++        let (w, h) = (size.x * style.width, size.y);
++        let x = match style.h { Anchor::Left => 0.0, Anchor::Center => -w / 2.0, Anchor::Right => -w };
++        let y = match style.v { VAnchor::Top => 0.0, VAnchor::Middle => -h / 2.0, VAnchor::Bottom => -h };
++        for q in [p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)] {
++            self.bounds.extend(pos + q.turned(style.angle));
++        }
++    }
++
++    fn image_quad(&mut self, _: &openecraft_core::model::ImageItem, corners: &[P; 4]) {
++        corners.iter().for_each(|q| self.bounds.extend(*q));
++    }
+ }
+ 
+ /// The grips and the turning handle of the selected element, the one under the pointer
+@@ -808,3 +894,6 @@ pub fn add_pin(se: &mut SymbolEditor, u: &mut UserSymbol, pos: P) {
+         se.hit = Some(Hit::Pin(u.pins.len() - 1));
+     }
+ }
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/openecraft-panes/src/app/symbol_editor/tests.rs b/crates/openecraft-panes/src/app/symbol_editor/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..bfdea2f320d34067314fa8203f43a3550b63dd19
+--- /dev/null
++++ b/crates/openecraft-panes/src/app/symbol_editor/tests.rs
+@@ -0,0 +1,73 @@
++use super::*;
++use egui::{Event, Modifiers, RawInput, Rect};
++
++#[test]
++fn fit_includes_off_origin_text_and_pins_and_preserves_a_manual_view() {
++    let ctx = egui::Context::default();
++    let mut editor = SymbolEditor::default();
++    let mut symbol = UserSymbol {
++        prims: vec![Prim::Text {
++            pos: p(140.0, 180.0),
++            text: "Rotated caption".into(),
++            size: 6.0,
++            anchor: Anchor::Left,
++            angle: Some(90.0),
++            color: None,
++        }],
++        pins: vec![UserPin {
++            pos: p(210.0, 220.0),
++            label: "Connection point".into(),
++            internal: false,
++        }],
++        ..Default::default()
++    };
++    let draw = |editor: &mut SymbolEditor, symbol: &mut UserSymbol, size| {
++        let mut rect = Rect::NOTHING;
++        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, size));
++        let mut output = ctx.run_ui(RawInput { screen_rect, ..Default::default() }, |ui| {
++            rect = canvas(ui, editor, symbol);
++        });
++        output.textures_delta.clear();
++        (rect, output.shapes)
++    };
++    let (rect, shapes) = draw(&mut editor, &mut symbol, vec2(750.0, 460.0));
++    for label in ["Rotated caption", "Connection point"] {
++        let shape = shapes.iter().find(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)).expect(label);
++        assert!(rect.shrink(8.0).contains_rect(shape.shape.visual_bounding_rect()));
++    }
++    let manual_view = (4.0, vec2(30.0, -20.0));
++    (editor.zoom, editor.pan) = manual_view;
++    draw(&mut editor, &mut symbol, vec2(900.0, 700.0));
++    assert_eq!((editor.zoom, editor.pan), manual_view);
++    assert!(!editor.fit_pending);
++}
++
++#[test]
++fn the_wheel_can_return_to_a_fit_below_the_normal_minimum_zoom() {
++    let ctx = egui::Context::default();
++    let mut editor = SymbolEditor::default();
++    let mut symbol = UserSymbol {
++        prims: vec![Prim::Line { a: p(-1000.0, 0.0), b: p(1000.0, 0.0), dashed: false }],
++        ..Default::default()
++    };
++    let mut frame = |events| {
++        let screen = Rect::from_min_size(Pos2::ZERO, vec2(140.0, 120.0));
++        ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
++            canvas(ui, &mut editor, &mut symbol);
++        }).textures_delta.clear();
++        editor.zoom
++    };
++    let fit = frame(vec![]);
++    assert!(fit < MIN_ZOOM);
++    frame(vec![Event::PointerMoved(pos2(70.0, 60.0))]);
++    let wheel = |delta| Event::MouseWheel {
++        unit: egui::MouseWheelUnit::Line,
++        delta: vec2(0.0, delta),
++        phase: egui::TouchPhase::Move,
++        source: egui::MouseWheelSource::Wheel,
++        modifiers: Modifiers::NONE,
++    };
++    let closer = frame(vec![wheel(1.0)]);
++    assert!(closer > fit && closer < MIN_ZOOM);
++    assert!((frame(vec![wheel(-1.0)]) - fit).abs() < 1e-6);
++}
+diff --git a/docs/de/features/symbols.md b/docs/de/features/symbols.md
+index e5918ec95c5450116c51f9fcaea57e8f386fa640..3f45e788e551ab5962fb686e9c4cc6297c17d3c0 100644
+--- a/docs/de/features/symbols.md
++++ b/docs/de/features/symbols.md
+@@ -66,6 +66,11 @@ unten, im 4-mm-Raster, jeder mit eigenem Namen und eigenem Punkt); er antwortet
+ was dem Symbol noch fehlt. Gefüllte Formen einer Zeichnung bleiben nur gefüllt, wenn sie
+ schwarz oder fast schwarz sind; hellere werden zu Umrissen. Eine Bilddatei darf bis zu
+ 4 MiB groß sein.
++Die Zeichenfläche füllt den Platz zwischen **Bibliothek** und **Eigenschaften**. Ziehen
++Sie einen Trenner, um die Breite zu ändern, oder blenden Sie die Bereiche mit den
++Schaltflächen über der Zeichenfläche aus. Beim Auswählen eines Symbols werden seine
++Grafik, Beschriftungen und Anschlusspunkte eingepasst. Mit **Einpassen** kehren Sie
++nach dem Zoomen oder Verschieben zur Gesamtansicht zurück.
+ Ein ausgewähltes Element zeigt **Griffe** wie die Formen einer Seite: die Ecken und
+ Kantenmitten von Rechtecken, die Ecken von Bildern (das Seitenverhältnis bleibt), die
+ Enden und Eckpunkte von Linien und Polylinien, vier Punkte eines Kreises für seinen
+diff --git a/docs/es/features/symbols.md b/docs/es/features/symbols.md
+index cc026ae82885afaf2fe05bd55529bf0ec5f09e63..2a0cb03eaa525fedd5eb02225e067dd022c028d2 100644
+--- a/docs/es/features/symbols.md
++++ b/docs/es/features/symbols.md
+@@ -70,6 +70,11 @@ izquierda, y hacia abajo, en la rejilla de 4 mm, cada uno con un nombre y un pun
+ propios); su respuesta indica lo que aún le falta al símbolo. Las formas rellenas de un
+ dibujo solo siguen rellenas si son negras o casi negras; las más claras se convierten en
+ contornos. Un archivo de imagen puede ocupar hasta 4 MiB.
++El lienzo ocupa el espacio entre los paneles **Biblioteca** y **Propiedades**. Arrastre
++un separador para cambiar el ancho del panel o use los botones sobre el lienzo para
++ocultarlo. Al seleccionar un símbolo, su dibujo, sus rótulos y sus puntos de conexión
++se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampliar o
++desplazar el dibujo.
+ Un elemento seleccionado muestra **tiradores** como las formas de una página: las
+ esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
+ imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y
+diff --git a/docs/features/symbols.md b/docs/features/symbols.md
+index 1a70ad55cc751dc25d22965b63015039111a479f..f7341a3598fa3b7d4dd1577e7f6272b420979b02 100644
+--- a/docs/features/symbols.md
++++ b/docs/features/symbols.md
+@@ -59,6 +59,10 @@ the top left corner, y downwards, on the 4 mm grid, each with a name and a point
+ own); it answers with what the symbol still lacks. Filled shapes of a drawing stay
+ filled only when they are black or nearly so; lighter ones become outlines. A picture
+ file may hold up to 4 MiB.
++The canvas fills the space between the **Library** and **Properties** panes. Drag a
++divider to resize its pane, or use the buttons above the canvas to hide either pane.
++Selecting a symbol fits its graphics, labels and connection points to the canvas.
++Use **Fit** to restore the full view after zooming or panning.
+ A selected element shows **grips** like the shapes of a page: the corners and edge
+ middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
+ corner points of lines and polylines, four points on a circle for its radius. Its round
+diff --git a/docs/fr/features/symbols.md b/docs/fr/features/symbols.md
+index 33ad92581ef2c7f5991beb19a4f4e66c7f50a193..a7cbf93842e7897e142b279db221d7fa82e89379 100644
+--- a/docs/fr/features/symbols.md
++++ b/docs/fr/features/symbols.md
+@@ -71,6 +71,11 @@ vers le bas, sur la grille de 4 mm, chacun avec un nom et un point qui lui sont
+ sa réponse indique ce qui manque encore au symbole. Les formes remplies d'un dessin ne
+ restent remplies que si elles sont noires ou presque ; les plus claires deviennent des
+ contours. Un fichier d'image peut peser jusqu'à 4 Mio.
++La zone de dessin remplit l'espace entre les volets **Bibliothèque** et **Propriétés**.
++Faites glisser un séparateur pour redimensionner son volet ou utilisez les boutons
++au-dessus du dessin pour masquer l'un des volets. La sélection d'un symbole ajuste à
++la vue son dessin, ses libellés et ses points de connexion. Cliquez sur **Ajuster**
++pour retrouver la vue d'ensemble après un zoom ou un déplacement.
+ Un élément sélectionné montre des **poignées** comme les formes d'une page : les coins et
+ milieux des bords des rectangles, les coins des images (le rapport d'aspect est
+ conservé), les extrémités et sommets des lignes et polylignes, quatre points d'un cercle
+diff --git a/openecraft/src/app.rs b/openecraft/src/app.rs
+index 0d28cdec0d9583e3643090f4e20b4666070ace63..1a46c0fedf5ab0de9a328dc5068f45deac168eb3 100644
+--- a/openecraft/src/app.rs
++++ b/openecraft/src/app.rs
+@@ -1065,6 +1065,7 @@ impl App {
+             self.copy_project = None;
+         }
+         self.session.replace(prj, file_name, tracked);
++        self.symed.select_symbol(None);
+         if std::mem::take(&mut self.closed) {
+             // Opened from File › Start that stood alone: the project comes to the front.
+             self.show_pane(crate::dock::main_document(self.workspace));
+diff --git a/openecraft/src/app/symbol_editor.rs b/openecraft/src/app/symbol_editor.rs
+index 030ebb9f286d5825a3fd3146c64384bc33f0bce0..4143683272a5ed5e4856f50fe0383f486b4d117a 100644
+--- a/openecraft/src/app/symbol_editor.rs
++++ b/openecraft/src/app/symbol_editor.rs
+@@ -3,6 +3,7 @@ use openecraft_i18n::{tr, tr_fmt};
+ use super::App;
+ use crate::editor::Tool;
+ use openecraft_core::geom::p;
++use openecraft_core::model::Project;
+ use openecraft_core::letter_codes;
+ use crate::io::Purpose;
+ use openecraft_core::symbols::{self, Prim};
+@@ -17,125 +18,89 @@ impl App {
+         let mut action = None;
+         let (prj, se) = (self.session.prj.legacy_mut(), &mut self.symed);
+         if se.sel.as_ref().map(|k| !prj.symbols.iter().any(|u| &u.key == k)).unwrap_or(true) {
+-            se.sel = prj.symbols.first().map(|u| u.key.clone());
+-            se.hit = None;
++            se.select_symbol(prj.symbols.first().map(|u| u.key.clone()));
+         }
+         ui.scope(|ui| {
+-            ui.horizontal_top(|ui| {
+-                // ------------------------------------------------ symbol list
+-                ui.vertical(|ui| {
+-                    ui.set_width(180.0);
+-                    ui.horizontal_wrapped(|ui| {
+-                        if icons::text_button(ui, Icon::Plus, tr("New")).clicked() {
+-                            let mut u = UserSymbol::default();
+-                            u.key = symlib::new_key(&prj.symbols, &u.name);
+-                            u.prims.push(Prim::Poly { pts: vec![p(-4.0, -4.0), p(4.0, -4.0), p(4.0, 4.0), p(-4.0, 4.0)], closed: true, fill: false });
+-                            u.pins = vec![UserPin { pos: p(0.0, -8.0), label: "1".into(), internal: false }, UserPin { pos: p(0.0, 8.0), label: "2".into(), internal: false }];
+-                            u.prims.push(Prim::Line { a: p(0.0, -8.0), b: p(0.0, -4.0), dashed: false });
+-                            u.prims.push(Prim::Line { a: p(0.0, 4.0), b: p(0.0, 8.0), dashed: false });
+-                            se.sel = Some(u.key.clone());
+-                            prj.symbols.push(u);
+-                        }
+-                        ui.menu_button(tr("Copy built-in…"), |ui| {
+-                            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
+-                                for cat in symbols::Category::ALL {
+-                                    ui.menu_button(cat.title(), |ui| {
+-                                        for def in symbols::library().iter().filter(|d| d.category == cat) {
+-                                            if ui.button(tr(def.name)).clicked() {
+-                                                let mut u = symlib::from_def(def, &prj.symbols);
+-                                                if u.class.is_empty() {
+-                                                    u.class = letter_codes::class_of_symbol(def).unwrap_or_default().to_string();
+-                                                }
+-                                                se.sel = Some(u.key.clone());
+-                                                prj.symbols.push(u);
+-                                                ui.close();
+-                                            }
+-                                        }
+-                                    });
+-                                }
+-                            });
+-                        });
+-                        if icons::text_button(ui, Icon::Image, tr("From image…")).on_hover_text(tr("New symbol showing a picture (PNG, JPEG) or an SVG drawing, named after the file; its connection points are added afterwards")).clicked() {
+-                            action = Some(Action::FromImage);
+-                        }
+-                    });
+-                    ui.horizontal(|ui| {
+-                        if icons::text_button(ui, Icon::Upload, tr("Import…")).on_hover_text(tr("Merge a symbol library file")).clicked() {
+-                            action = Some(Action::Import);
++            let width = ui.available_width();
++            egui::Panel::top("symbol_view_tools").show(ui, |ui| {
++                ui.horizontal_wrapped(|ui| {
++                    if icons::toggle_button(ui, Icon::Panes, tr("Library"), se.show_library).clicked() {
++                        se.show_library = !se.show_library;
++                    }
++                    ui.add_enabled_ui(se.sel.is_some(), |ui| {
++                        if icons::toggle_button(ui, Icon::Properties, tr("Properties"), se.show_properties).clicked() {
++                            se.show_properties = !se.show_properties;
+                         }
+-                        if ui.add_enabled_ui(!prj.symbols.is_empty(), |ui| icons::text_button(ui, Icon::Download, tr("Export…"))).inner.on_hover_text(tr("All user symbols as library file")).clicked() {
+-                            action = Some(Action::Export);
++                        if icons::text_button(ui, Icon::Fit, tr("Fit")).clicked() {
++                            se.fit_pending = true;
+                         }
+                     });
++                });
++            });
++            if se.show_library {
++                let max_width = (width * 0.28).min(360.0);
++                let frame = egui::Frame::side_top_panel(ui.style());
++                let separator = ui.visuals().widgets.noninteractive.bg_stroke.width.round();
++                let import_button = ui.spacing().interact_size.y + button_text_width(ui, tr("Import…"));
++                let min_width = (import_button + frame.total_margin().sum().x + separator).ceil().min(max_width);
++                egui::Panel::left("symbol_library").resizable(min_width < max_width).size_range(min_width..=max_width)
++                    .frame(frame).default_size(225.0_f32.clamp(min_width, max_width)).show(ui, |ui| {
++                    egui::ScrollArea::horizontal().id_salt("symbol_library_tools").min_scrolled_width(0.0)
++                        .auto_shrink([false, true]).show(ui, |ui| library_tools(ui, se, prj, &mut action));
+                     ui.separator();
+-                    egui::ScrollArea::vertical().id_salt("symlist").max_height(420.0).show(ui, |ui| {
++                    // Report the requested panel width even when a long translation or name cannot fit.
++                    egui::ScrollArea::both().id_salt("symlist").min_scrolled_width(0.0).min_scrolled_height(0.0)
++                        .auto_shrink([false, false]).show(ui, |ui| {
+                         let mut libs: Vec<&str> = prj.symbols.iter().map(|u| u.library.as_str()).collect();
+                         libs.sort();
+                         libs.dedup();
+                         let mut pick = None;
+                         for lib in libs {
+-                            ui.label(RichText::new(if lib.is_empty() { "(no library)" } else { lib }).strong());
++                            ui.add(egui::Label::new(RichText::new(if lib.is_empty() { "(no library)" } else { lib }).strong()).truncate());
+                             for u in prj.symbols.iter().filter(|u| u.library == lib) {
+                                 let n = symlib::usage(prj, &u.key);
+                                 let text = if n > 0 { format!("{}  ({n}×)", u.name) } else { u.name.clone() };
+-                                if ui.selectable_label(se.sel.as_ref() == Some(&u.key), text).clicked() {
++                                if ui.add(egui::Button::selectable(se.sel.as_ref() == Some(&u.key), &text).truncate()).on_hover_text(text).clicked() {
+                                     pick = Some(u.key.clone());
+                                 }
+                             }
+                         }
+                         if let Some(k) = pick {
+-                            se.sel = Some(k);
+-                            se.hit = None;
+-                            se.start = None;
++                            se.select_symbol(Some(k));
+                         }
+                         if prj.symbols.is_empty() {
+                             ui.weak(tr("No user symbols yet. Create one or copy a built-in symbol."));
+                         }
+                     });
+                 });
+-                ui.separator();
+-                let Some(si) = se.sel.as_ref().and_then(|k| prj.symbols.iter().position(|u| &u.key == k)) else {
+-                    return;
+-                };
+-                // The widgets take mutable values even when the user is only viewing the symbol.
+-                let mut edited = prj.symbols[si].clone();
+-                // ------------------------------------------------ canvas
+-                ui.vertical(|ui| {
+-                    ui.horizontal_wrapped(|ui| {
+-                        for (t, label, tip) in SymTool::ALL {
+-                            if ui.selectable_label(se.tool == t, tr(label)).on_hover_text(tr(tip)).clicked() {
+-                                se.set_tool(t);
+-                            }
+-                        }
+-                    });
+-                    if se.tool == SymTool::Text {
+-                        ui.horizontal(|ui| {
+-                            ui.label(tr("Text"));
+-                            ui.text_edit_singleline(&mut se.text);
+-                        });
+-                    }
+-                    canvas(ui, se, &mut edited);
+-                    ui.weak(tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid"));
+-                });
+-                ui.separator();
+-                // ------------------------------------------------ properties
+-                ui.vertical(|ui| {
+-                    ui.set_width(270.0);
+-                    let usage = symlib::usage(prj, &prj.symbols[si].key);
++            }
++            let Some(si) = se.sel.as_ref().and_then(|k| prj.symbols.iter().position(|u| &u.key == k)) else {
++                return;
++            };
++            // The widgets take mutable values even when the user is only viewing the symbol.
++            let mut edited = prj.symbols[si].clone();
++            if se.show_properties {
++                let max_width = (width * 0.42).min(560.0);
++                let min_width = 190.0_f32.min(max_width);
++                egui::Panel::right("symbol_properties").resizable(min_width < max_width).size_range(min_width..=max_width)
++                    .default_size(420.0_f32.min(max_width)).show(ui, |ui| {
++                    let usage = symlib::usage(prj, &edited.key);
+                     let u = &mut edited;
+-                    egui::ScrollArea::vertical().id_salt("symprops").show(ui, |ui| {
++                    egui::ScrollArea::both().id_salt("symprops").min_scrolled_width(0.0).min_scrolled_height(0.0)
++                        .auto_shrink([false, false]).show(ui, |ui| {
+                         symbol_properties(ui, prj, u);
+                         ui.separator();
+                         if let Some(a) = element_properties(ui, prj, se, u) {
+                             action = Some(a);
+                         }
+                         ui.separator();
+-                        for msg in symlib::problems(u) {
++                        let problems = symlib::problems(u);
++                        for msg in &problems {
+                             ui.colored_label(crate::style::lock(), format!("⚠ {msg}"));
+                         }
+                         ui.label(tr_fmt!("Placed {}× in the project", usage));
+-                        ui.horizontal(|ui| {
+-                            if ui.add_enabled_ui(symlib::problems(u).is_empty(), |ui| icons::text_button(ui, Icon::Markup, tr("Place in schematic"))).inner.clicked() {
++                        ui.horizontal_wrapped(|ui| {
++                            if ui.add_enabled_ui(problems.is_empty(), |ui| icons::text_button(ui, Icon::Markup, tr("Place in schematic"))).inner.clicked() {
+                                 action = Some(Action::Place(u.key.clone()));
+                             }
+                             if ui.button(tr("Duplicate")).clicked() {
+@@ -148,10 +113,26 @@ impl App {
+                         });
+                     });
+                 });
+-                if edited != prj.symbols[si] {
+-                    prj.symbols[si] = edited;
++            }
++            egui::CentralPanel::default().frame(egui::Frame::NONE.inner_margin(6)).show(ui, |ui| {
++                drawing_tools(ui, se);
++                if se.tool == SymTool::Text {
++                    ui.horizontal(|ui| {
++                        ui.label(tr("Text"));
++                        ui.text_edit_singleline(&mut se.text);
++                    });
++                }
++                let hint = tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid");
++                if ui.available_height() >= 64.0 {
++                    egui::Panel::bottom("symbol_canvas_hint").frame(egui::Frame::NONE).show(ui, |ui| {
++                        ui.add(egui::Label::new(RichText::new(hint).weak()).truncate()).on_hover_text(hint);
++                    });
+                 }
++                canvas(ui, se, &mut edited);
+             });
++            if edited != prj.symbols[si] {
++                prj.symbols[si] = edited;
++            }
+         });
+         match action {
+             Some(Action::Import) => self.io.open(ctx, Purpose::Symbols),
+@@ -171,13 +152,12 @@ impl App {
+                 let mut copy = self.session.prj.symbols[si].clone();
+                 copy.name = format!("{} (copy)", copy.name);
+                 copy.key = symlib::new_key(&self.session.prj.symbols, &copy.name);
+-                self.symed.sel = Some(copy.key.clone());
++                self.symed.select_symbol(Some(copy.key.clone()));
+                 self.session.prj.legacy_mut().symbols.push(copy);
+             }
+             Some(Action::Delete(si)) => {
+                 self.session.prj.legacy_mut().symbols.remove(si);
+-                self.symed.sel = None;
+-                self.symed.hit = None;
++                self.symed.select_symbol(None);
+             }
+             Some(Action::FallbackImage) => self.io.open(ctx, Purpose::SymbolPicture),
+             Some(Action::FromImage) => self.io.open(ctx, Purpose::SymbolImage),
+@@ -206,8 +186,7 @@ impl App {
+         let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+         match openecraft_core::symbol_image::symbol(&self.session.prj.symbols, name, file, bytes, openecraft_core::symbol_image::WIDTH, None, Vec::new()) {
+             Ok(u) => {
+-                self.symed.sel = Some(u.key.clone());
+-                self.symed.fit(&u);
++                self.symed.select_symbol(Some(u.key.clone()));
+                 self.session.edit(openecraft_core::engine::Origin::Editor, "create_symbol_from_image", |prj| prj.symbols.push(u));
+             }
+             Err(e) => self.notify_error(ctx, e),
+@@ -215,5 +194,108 @@ impl App {
+     }
+ }
+ 
++fn button_text_width(ui: &egui::Ui, text: &str) -> f32 {
++    let style = egui::TextStyle::Button.resolve(ui.style());
++    ui.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_owned(), style, egui::Color32::WHITE).size().x)
++        + 2.0 * ui.spacing().button_padding.x
++}
++
++fn library_tools(ui: &mut egui::Ui, se: &mut SymbolEditor, prj: &mut Project, action: &mut Option<Action>) {
++    let (new, copy, import, export) = (tr("New"), tr("Copy built-in…"), tr("Import…"), tr("Export…"));
++    let icon_width = ui.spacing().interact_size.y;
++    let gap = ui.spacing().item_spacing.x;
++    let creation_width = icon_width + button_text_width(ui, new) + gap
++        + button_text_width(ui, copy).max(ui.spacing().interact_size.x);
++    let transfer_width = icon_width + button_text_width(ui, import) + gap
++        + icon_width + button_text_width(ui, export);
++    let paired = ui.available_width() >= creation_width.max(transfer_width).ceil();
++    ui.horizontal_wrapped(|ui| {
++        if icons::text_button(ui, Icon::Plus, new).clicked() {
++            let mut u = UserSymbol::default();
++            u.key = symlib::new_key(&prj.symbols, &u.name);
++            u.prims.push(Prim::Poly { pts: vec![p(-4.0, -4.0), p(4.0, -4.0), p(4.0, 4.0), p(-4.0, 4.0)], closed: true, fill: false });
++            u.pins = vec![UserPin { pos: p(0.0, -8.0), label: "1".into(), internal: false }, UserPin { pos: p(0.0, 8.0), label: "2".into(), internal: false }];
++            u.prims.push(Prim::Line { a: p(0.0, -8.0), b: p(0.0, -4.0), dashed: false });
++            u.prims.push(Prim::Line { a: p(0.0, 4.0), b: p(0.0, 8.0), dashed: false });
++            se.select_symbol(Some(u.key.clone()));
++            prj.symbols.push(u);
++        }
++        if !paired {
++            ui.end_row();
++        }
++        let menu = egui::menu::MenuButton::from_button(egui::Button::new(copy).truncate());
++        let (response, _) = menu.ui(ui, |ui| {
++            egui::ScrollArea::vertical().max_height(400.0).show(ui, |ui| {
++                for cat in symbols::Category::ALL {
++                    ui.menu_button(cat.title(), |ui| {
++                        for def in symbols::library().iter().filter(|d| d.category == cat) {
++                            if ui.button(tr(def.name)).clicked() {
++                                let mut u = symlib::from_def(def, &prj.symbols);
++                                if u.class.is_empty() {
++                                    u.class = letter_codes::class_of_symbol(def).unwrap_or_default().to_string();
++                                }
++                                se.select_symbol(Some(u.key.clone()));
++                                prj.symbols.push(u);
++                                ui.close();
++                            }
++                        }
++                    });
++                }
++            });
++        });
++        response.on_hover_text(copy);
++        ui.end_row();
++        if icons::text_button(ui, Icon::Upload, import).on_hover_text(tr("Merge a symbol library file")).clicked() {
++            *action = Some(Action::Import);
++        }
++        let enabled = !prj.symbols.is_empty();
++        let export = if paired {
++            ui.add_enabled(enabled, |ui: &mut egui::Ui| icons::text_button(ui, Icon::Download, export))
++        } else {
++            ui.end_row();
++            ui.add_enabled(enabled, egui::Button::new(export).truncate())
++        };
++        if export.on_hover_text(tr("All user symbols as library file")).clicked() {
++            *action = Some(Action::Export);
++        }
++        ui.end_row();
++        if icons::text_button(ui, Icon::Image, tr("From image…")).on_hover_text(tr("New symbol showing a picture (PNG, JPEG) or an SVG drawing, named after the file; its connection points are added afterwards")).clicked() {
++            *action = Some(Action::FromImage);
++        }
++    });
++}
++
++fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
++    let icon_width = ui.spacing().interact_size.y;
++    let gap = ui.spacing().item_spacing.x;
++    let full_width = SymTool::ALL.iter().map(|(_, label, _)| {
++        button_text_width(ui, tr(label)).max(ui.spacing().interact_size.x)
++    }).sum::<f32>() + gap * (SymTool::ALL.len() - 1) as f32;
++    let full = ui.available_width() >= full_width.ceil();
++    let quick = ui.available_width() >= 2.0 * icon_width + gap;
++    ui.horizontal(|ui| {
++        if full {
++            for (tool, label, tip) in SymTool::ALL {
++                if ui.selectable_label(se.tool == tool, tr(label)).on_hover_text(tr(tip)).clicked() {
++                    se.set_tool(tool);
++                }
++            }
++        } else if quick && icons::toggle_button(ui, Icon::Select, tr("⬉ Select"), se.tool == SymTool::Select).clicked() {
++            se.set_tool(SymTool::Select);
++        }
++        if !full {
++            let menu = icons::button(ui, Icon::ChevronDown, tr("Tools"));
++            egui::Popup::menu(&menu).show(|ui| {
++                for (tool, label, tip) in SymTool::ALL {
++                    if ui.selectable_label(se.tool == tool, tr(label)).on_hover_text(tr(tip)).clicked() {
++                        se.set_tool(tool);
++                        ui.close();
++                    }
++                }
++            });
++        }
++    });
++}
++
+ #[cfg(test)]
+ mod tests;
+diff --git a/openecraft/src/app/symbol_editor/tests.rs b/openecraft/src/app/symbol_editor/tests.rs
+index 3525e0a3db0adf89bae3b7d8fa63bee522c4aa39..ceb383f220c6fab68fb8d9b3fc95743a38fbd9d2 100644
+--- a/openecraft/src/app/symbol_editor/tests.rs
++++ b/openecraft/src/app/symbol_editor/tests.rs
+@@ -1,23 +1,156 @@
+ use super::*;
+-// uses of the module
+-use super::super::App;
+-use openecraft_core::symbols::{self};
+-use egui::vec2;
++use crate::editor::Palette;
++use egui::{vec2, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
++
++#[test]
++fn the_symbol_canvas_fills_the_pane_and_can_reclaim_the_side_panels() {
++    let ctx = egui::Context::default();
++    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
++    app.session.prj.legacy_mut().symbols.push(UserSymbol {
++        key: "user:layout".into(),
++        ..Default::default()
++    });
++    let draw = |app: &mut App, width, height| {
++        let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
++        let mut output = ctx.run_ui(
++            RawInput {
++                screen_rect: Some(screen),
++                ..Default::default()
++            },
++            |ui| {
++                app.symbol_editor_pane(ui);
++            },
++        );
++        output.textures_delta.clear();
++        let paper = Palette::new(ctx.style_of(ctx.theme()).visuals.dark_mode).paper;
++        output
++            .shapes
++            .iter()
++            .find_map(|s| match &s.shape {
++                egui::Shape::Rect(r)
++                    if r.fill == paper && r.corner_radius == egui::CornerRadius::same(4) =>
++                {
++                    Some(r.rect)
++                }
++                _ => None,
++            })
++            .expect("symbol canvas")
++    };
++    let narrow = draw(&mut app, 800.0, 500.0);
++    let wide = draw(&mut app, 1600.0, 900.0);
++    assert!(narrow.width() > 200.0 && narrow.height() > 250.0);
++    assert!(wide.width() > 800.0 && wide.height() > 790.0);
++    assert!(wide.right() < 1500.0, "properties have a separate area");
++    app.symed.show_library = false;
++    app.symed.show_properties = false;
++    assert!(draw(&mut app, 800.0, 500.0).width() > 770.0);
++}
+ 
+ #[test]
+ fn a_symbol_made_from_a_picture_is_shown_whole() {
+     let ctx = egui::Context::default();
+     let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+-    // The canvas was zoomed in and panned elsewhere before.
+     (app.symed.zoom, app.symed.pan) = (40.0, vec2(300.0, -200.0));
+     let svg = r#"<svg viewBox="0 0 20 10"><rect x="0" y="0" width="20" height="10" fill="none" stroke="black"/></svg>"#;
+     app.symbol_image_loaded(&ctx, "board.svg", svg.as_bytes());
+-    let se = &app.symed;
+-    let u = app.session.prj.symbols.iter().find(|u| se.sel.as_ref() == Some(&u.key)).expect("selected");
+-    let b = symbols::bounds_of(&u.prims, u.pins.iter().map(|pin| pin.pos));
+-    for q in [b.min, b.max] {
+-        let s = CANVAS / 2.0 + se.pan + vec2(q.x, q.y) * se.zoom;
+-        assert!((0.0..=CANVAS.x).contains(&s.x) && (0.0..=CANVAS.y).contains(&s.y), "{q:?} at {s:?}");
++    let se = &mut app.symed;
++    let mut symbol = app.session.prj.symbols.iter()
++        .find(|u| se.sel.as_ref() == Some(&u.key)).expect("selected").clone();
++    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 340.0))), ..Default::default() };
++    let mut rect = Rect::NOTHING;
++    ctx.run_ui(input, |ui| rect = canvas(ui, se, &mut symbol)).textures_delta.clear();
++    let bounds = symbols::bounds_of(&symbol.prims, symbol.pins.iter().map(|pin| pin.pos));
++    for q in [bounds.min, bounds.max] {
++        let screen = rect.center() + se.pan + vec2(q.x, q.y) * se.zoom;
++        assert!(rect.contains(screen), "{q:?} at {screen:?} outside {rect:?}");
+     }
+-    assert!((b.max.x - b.min.x) * se.zoom > CANVAS.x / 2.0);
++    assert!(bounds.width() * se.zoom > rect.width() / 2.0);
++}
++
++#[test]
++fn dragging_symbol_panels_moves_the_clip_and_canvas_together() {
++    openecraft_i18n::with_lang(openecraft_i18n::Lang::Ru, || {
++        let ctx = egui::Context::default();
++        let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
++        let name = "OWEN 210-04";
++        app.session.prj.legacy_mut().symbols.push(UserSymbol {
++            key: "user:layout".into(),
++            name: name.into(),
++            ..Default::default()
++        });
++        let properties_heading = tr("Symbol");
++        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 180.0));
++        let mut draw = |events| {
++            let mut output = ctx.run_ui(
++                RawInput {
++                    screen_rect: Some(screen),
++                    events,
++                    ..Default::default()
++                },
++                |ui| app.symbol_editor_pane(ui),
++            );
++            output.textures_delta.clear();
++            let paper = Palette::new(ctx.style_of(ctx.theme()).visuals.dark_mode).paper;
++            let canvas = output.shapes.iter().find_map(|s| match &s.shape {
++                egui::Shape::Rect(r) if r.fill == paper && r.corner_radius == egui::CornerRadius::same(4) => Some(r.rect),
++                _ => None,
++            }).expect("visible canvas");
++            let text_shape = |label| {
++                output.shapes.iter().find(|s| {
++                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)
++                }).expect(label)
++            };
++            let library = text_shape(name);
++            let import = text_shape(tr("Import…"));
++            let import_text = import.shape.visual_bounding_rect();
++            assert!(import.clip_rect.expand(0.5).contains_rect(import_text), "import label fits");
++            let center_y = |label| text_shape(label).shape.visual_bounding_rect().center().y;
++            let creation_paired = (center_y(tr("New")) - center_y(tr("Copy built-in…"))).abs() < 3.0;
++            let transfer_paired = (import_text.center().y - center_y(tr("Export…"))).abs() < 3.0;
++            assert_eq!(creation_paired, transfer_paired, "both pairs use the same layout");
++            (canvas, library.clip_rect, text_shape(properties_heading).clip_rect,
++                library.shape.visual_bounding_rect().top(), import.clip_rect.right() - import_text.right(), transfer_paired)
++        };
++        let button = |pos, pressed| Event::PointerButton {
++            pos,
++            button: PointerButton::Primary,
++            pressed,
++            modifiers: Modifiers::NONE,
++        };
++        draw(vec![]);
++        for left in [true, false] {
++            let (before, _, _, library_top, _, initially_paired) = draw(vec![]);
++            let edge = |canvas: Rect| if left { canvas.left() - 6.0 } else { canvas.right() + 6.0 };
++            let start = egui::pos2(edge(before), before.center().y);
++            assert_eq!(draw(vec![Event::PointerMoved(start)]).0, before, "hover does not resize");
++            draw(vec![button(start, true)]);
++            for dx in if left { [128.0, -30.0] } else { [75.0, 180.0] } {
++                let at = start + vec2(dx, 0.0);
++                let (during, library, properties, row_top, _, paired) = draw(vec![Event::PointerMoved(at)]);
++                assert!((edge(during) - at.x).abs() <= 1.0, "divider follows the pointer: {during:?}, {at:?}");
++                let clip_edge = if left { library.right() } else { properties.left() };
++                assert!((clip_edge - at.x).abs() <= 14.0, "content is clipped near the divider: {clip_edge}, {at:?}");
++                assert_eq!(during.y_range(), before.y_range(), "toolbar keeps the same height");
++                assert_eq!(paired, if left { dx > 0.0 } else { initially_paired });
++                if paired == initially_paired {
++                    assert_eq!(row_top, library_top, "library row is stable within the same layout");
++                }
++            }
++            if left {
++                let at = egui::pos2(screen.left() + 40.0, start.y);
++                let (minimum, _, _, row_top, import_slack, paired) = draw(vec![Event::PointerMoved(at)]);
++                assert!(edge(minimum) > at.x, "splitter stops at the minimum");
++                assert!(import_slack < 14.0, "the import button sets the minimum width: {import_slack}");
++                assert!(!paired);
++                assert_eq!(row_top, library_top, "the buttons and library row return to the narrow layout");
++                let (wide, _, _, row_top, _, paired) = draw(vec![Event::PointerMoved(start + vec2(128.0, 0.0))]);
++                assert!(paired, "the two pairs return when widening again");
++                assert!(row_top < library_top && (edge(wide) - start.x - 128.0).abs() <= 1.0);
++            }
++            let expected = draw(vec![]).0;
++            let at = egui::pos2(edge(expected), start.y);
++            draw(vec![button(at, false)]);
++            assert_eq!(draw(vec![]).0, expected, "width persists after release");
++        }
++    });
+ }

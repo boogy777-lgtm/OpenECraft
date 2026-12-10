@@ -1,0 +1,1232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: boogy777-lgtm <boogy777@gmail.com>
+Date: Fri, 4 Dec 2026 12:53:36 +0500
+Subject: [PATCH] Add curve trimming to the symbol editor and CLI/MCP
+
+Use the same intersection plan for the highlighted span, the applied
+edit and the trim_symbol_curve command.
+---
+ CHANGELOG.md                                  |   4 +
+ crates/openecraft-api/src/builtin/drawing.rs  |  28 ++
+ .../src/builtin/drawing/tests.rs              |  22 +
+ .../src/catalog/editor/required.tsv           |   4 +
+ .../openecraft-i18n/src/catalog/editor/ru.tsv |   4 +
+ .../src/catalog/plugins/required.tsv          |   3 +
+ .../src/catalog/plugins/ru.tsv                |   3 +
+ crates/openecraft-model/src/symlib.rs         |   1 +
+ crates/openecraft-model/src/symlib/trim.rs    | 398 ++++++++++++++++++
+ .../openecraft-model/src/symlib/trim/tests.rs | 217 ++++++++++
+ .../openecraft-panes/src/app/symbol_editor.rs |  34 +-
+ .../src/app/symbol_editor/tests.rs            |  78 ++++
+ crates/openecraft-ui/src/icons.rs             |   6 +-
+ docs/de/features/symbols.md                   |   3 +
+ docs/es/features/symbols.md                   |   3 +
+ docs/features/symbols.md                      |   3 +
+ docs/fr/features/symbols.md                   |   3 +
+ openecraft/src/app/symbol_editor.rs           |  25 +-
+ 18 files changed, 833 insertions(+), 6 deletions(-)
+ create mode 100644 crates/openecraft-model/src/symlib/trim.rs
+ create mode 100644 crates/openecraft-model/src/symlib/trim/tests.rs
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index b71333536af8050b25e1892947338fc04ee8d507..5649d40e44960108c726c9c237994f23b480cff5 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -5,6 +5,10 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
+ 
+ ## [0.1.6] - unreleased
+ 
++- **Trim curve in the symbol editor**: point at a stroke and click to remove or keep
++  the indicated span. The same operation is available as `trim_symbol_curve` from
++  the command line and MCP.
++
+ - **Editable circular arcs in symbols**: symbol libraries can store a circular arc
+   with its centre, radius, start angle and sweep. The symbol editor can edit these
+   properties without turning the arc into a polyline.
+diff --git a/crates/openecraft-api/src/builtin/drawing.rs b/crates/openecraft-api/src/builtin/drawing.rs
+index 372d25136ae3b23032e4d845bf42e3f450512465..ac55ee1227d2df853c291d5a835d94116da42b0a 100644
+--- a/crates/openecraft-api/src/builtin/drawing.rs
++++ b/crates/openecraft-api/src/builtin/drawing.rs
+@@ -16,6 +16,7 @@ use openecraft_core::parts;
+ use openecraft_core::settings;
+ use openecraft_core::symbols::{self, Anchor, Func, SymbolRef};
+ use openecraft_core::symlib::Symbols;
++use openecraft_core::symlib::trim::{plan_trim, TrimMode};
+ use openecraft_core::arrange::{self, Align};
+ use openecraft_core::netlist::junctions;
+ use openecraft_core::{cabledef, conndef, graphics, macro_boxes, render, routing};
+@@ -61,6 +62,18 @@ pub static CTX_COMMANDS: &[CtxSpec] = &[
+         params:&[param("definitions",Kind::Object,tr_const!("Symbol definitions in an items array"))],
+         run: |c, a| c.edit(|p| merge_symbol_definitions(p, a)),
+     },
++    CtxSpec {
++        name: "trim_symbol_curve",
++        help: tr_const!("Trims a user symbol stroke at the crossings around the indicated point"),
++        params: &[
++            param("symbol", Kind::Str, tr_const!("Symbol key")),
++            param("x", Kind::Num, tr_const!("X position in mm")),
++            param("y", Kind::Num, tr_const!("Y position in mm (downwards)")),
++            optional("tolerance", Kind::Num, tr_const!("Maximum distance from the stroke in mm (default: 0.1)")),
++            optional("keep", Kind::Bool, tr_const!("Keep the indicated span instead of removing it")),
++        ],
++        run: |c, a| c.edit(|p| trim_symbol_curve(p, a)),
++    },
+     CtxSpec {
+         name:"set_pin_connection_directions",
+         help:tr_const!("Sets allowed side contacts of a user symbol connection point"),
+@@ -939,6 +952,21 @@ fn create_symbol_from_image(prj: &mut Project, a: &Args) -> Result<Value, String
+     Ok(out)
+ }
+ 
++fn trim_symbol_curve(prj: &mut Project, a: &Args) -> Result<Value, String> {
++    let key = a.req("symbol");
++    let x = num_in(a, "x", f32::MIN, f32::MAX)?.expect("required x");
++    let y = num_in(a, "y", f32::MIN, f32::MAX)?.expect("required y");
++    let tolerance = num_in(a, "tolerance", 0.0, f32::MAX)?.unwrap_or(0.1);
++    let mode = if a.flag("keep") { TrimMode::Keep } else { TrimMode::Remove };
++    let index = prj.symbols.iter().position(|s| s.key == key).ok_or_else(|| tr_fmt!("Unknown user symbol: {}", key))?;
++    let Some(plan) = plan_trim(&prj.symbols[index].prims, p(x, y), tolerance, mode) else {
++        return Ok(json!({ "changed": false }));
++    };
++    let ends = plan.ends;
++    let count = plan.apply(&mut prj.symbols[index].prims);
++    Ok(json!({ "changed": true, "ends": ends, "pieces": count }))
++}
++
+ fn import_ema(prj: &mut Project, a: &Args) -> Result<Value, String> {
+     let variants = openecraft_core::symlib::ema::decode_with_library(a.req("xml"), &prj.symbols)?;
+     let added = openecraft_core::symlib::ema::import_project(prj, &variants);
+diff --git a/crates/openecraft-api/src/builtin/drawing/tests.rs b/crates/openecraft-api/src/builtin/drawing/tests.rs
+index 46fbc089b71721d59d2f974cb00099e7c8ca83ee..27efe7098bebd3b894431b38285db3f82131caf0 100644
+--- a/crates/openecraft-api/src/builtin/drawing/tests.rs
++++ b/crates/openecraft-api/src/builtin/drawing/tests.rs
+@@ -79,6 +79,28 @@ fn page_svg(prj: &Project, page: usize) -> String {
+     openecraft_core::svg::page_svg_with(prj, &openecraft_analysis::builtin_analysis(prj), page)
+ }
+ 
++#[test]
++fn trim_symbol_curve_keeps_the_symbol_identity_and_its_pins() {
++    use openecraft_core::symbols::Prim;
++    use openecraft_core::symlib::{UserPin, UserSymbol};
++    let mut session = new_session();
++    let line = |a, b| Prim::Line { a, b, dashed: false };
++    let symbol = UserSymbol {
++        key: "user:trim".into(),
++        prims: vec![line(p(0.0, 0.0), p(10.0, 0.0)), line(p(5.0, -2.0), p(5.0, 2.0))],
++        pins: vec![UserPin { pos: p(0.0, 0.0), label: "1".into(), internal: false }],
++        ..Default::default()
++    };
++    session.project_mut().unwrap().symbols.push(symbol.clone());
++    let miss = run(&mut session, "trim_symbol_curve", json!({"symbol":"user:trim","x":0.0,"y":1.0})).unwrap();
++    assert_eq!(miss["changed"], false);
++    let result = run(&mut session, "trim_symbol_curve", json!({"symbol":"user:trim","x":2.0,"y":0.0})).unwrap();
++    assert_eq!(result["pieces"], 1);
++    let mut expected = symbol;
++    expected.prims[0] = line(p(5.0, 0.0), p(10.0, 0.0));
++    assert_eq!(session.project().unwrap().symbols[0], expected);
++}
++
+ #[test]
+ fn core_label_preview_and_alignment_are_registered_and_guarded() {
+     let mut session = new_session();
+diff --git a/crates/openecraft-i18n/src/catalog/editor/required.tsv b/crates/openecraft-i18n/src/catalog/editor/required.tsv
+index 67ce85124bb2a118c7100fa48ef474de6299bab2..b2a582a3a24aa62265353bff1d00ea76b7cd57a5 100644
+--- a/crates/openecraft-i18n/src/catalog/editor/required.tsv
++++ b/crates/openecraft-i18n/src/catalog/editor/required.tsv
+@@ -1535,6 +1535,7 @@ KBL (VDA 4964) for harness manufacturing: parts, connectors, wires, connections
+ KBL usage	KBL-Verwendung	Usage KBL	Uso KBL
+ Keep	Behalten	Conserver	Conservar
+ Keep connections	Verbindungen halten	Conserver les connexions	Mantener conexiones
++Keep indicated span	Angezeigten Abschnitt behalten	Conserver la portion indiquée	Conservar el tramo indicado
+ Keep me signed in	Angemeldet bleiben	Rester connecté	Mantener la sesión iniciada
+ Keep sub-pages (3.a, 3.1) with the page before	Unterseiten (3.a, 3.1) bei der vorherigen Seite lassen	Garder les sous-pages (3.a, 3.1) avec la page précédente	Mantener las subpáginas (3.a, 3.1) con la página anterior
+ Keep the degree of protection	Schutzart erhalten	Conserver l'indice de protection	Mantener el grado de protección
+@@ -2331,6 +2332,7 @@ Plugin commands	Plugin-Befehle	Commandes de plugin	Comandos de plugin
+ Plugin folder	Plugin-Ordner	Dossier des plugins	Carpeta de plugins
+ Plugins add commands, checks, reports and exports. External plugins are loaded from the folders in the environment variable {} (one subfolder with a plugin.json per plugin).	Plugins fügen Befehle, Prüfungen, Berichte und Exporte hinzu. Externe Plugins werden aus den Ordnern der Umgebungsvariable {} geladen (ein Unterordner mit einer plugin.json je Plugin).	Les plugins ajoutent des commandes, des vérifications, des rapports et des exports. Les plugins externes sont chargés depuis les dossiers de la variable d'environnement {} (un sous-dossier avec un plugin.json par plugin).	Los plugins añaden comandos, comprobaciones, informes y exportaciones. Los plugins externos se cargan desde las carpetas de la variable de entorno {} (una subcarpeta con un plugin.json por plugin).
+ Plus and minus leads from the modules to the inverter	Plus- und Minusleitung von den Modulen zum Wechselrichter	Câbles plus et moins des modules à l'onduleur	Cables positivo y negativo de los módulos al inversor
++Point at a stroke to preview the span · click to trim · Esc to finish	Linie für die Abschnittsvorschau anvisieren · Klick zum Stutzen · Esc zum Beenden	Survoler un trait pour voir la portion · cliquer pour ajuster · Échap pour terminer	Apunte a un trazo para ver el tramo · haga clic para recortar · Esc para terminar
+ Points	Punkte	Points	Puntos
+ Polygon	Polygon	Polygone	Polígono
+ Polyline	Polylinie	Polyligne	Polilínea
+@@ -2520,6 +2522,7 @@ Remove from the harness	Aus dem Kabelbaum entfernen	Retirer du faisceau	Quitar d
+ Remove from the list	Aus der Liste entfernen	Retirer de la liste	Quitar de la lista
+ Remove from the station	Aus der Station entfernen	Retirer de la station	Quitar de la estación
+ Remove line breaks	Zeilenumbrüche entfernen	Supprimer les sauts de ligne	Quitar los saltos de línea
++Remove indicated span	Angezeigten Abschnitt entfernen	Supprimer la portion indiquée	Eliminar el tramo indicado
+ Remove numbers	Nummern entfernen	Supprimer les numéros	Quitar números
+ Remove part	Artikel entfernen	Retirer l'article	Quitar artículo
+ Remove profile	Profil entfernen	Supprimer le profil	Eliminar perfil
+@@ -3397,6 +3400,7 @@ Town	Ort	Ville	Localidad
+ Transfer project parts to database	Projektartikel in die Datenbank übernehmen	Transférer les articles du projet dans la base	Transferir los artículos del proyecto a la base de datos
+ Translate the project texts; documentation per language	Projekttexte übersetzen; Dokumentation je Sprache	Traduire les textes du projet ; documentation par langue	Traducir los textos del proyecto; documentación por idioma
+ Transparency: how much of the paper shows through	Transparenz: wie viel vom Papier durchscheint	Transparence : part du papier qui transparaît	Transparencia: cuánto del papel se ve a través
++Trim curve	Kurve stutzen	Ajuster la courbe	Recortar curva
+ Try again	Erneut versuchen	Réessayer	Reintentar
+ Try again now	Jetzt erneut versuchen	Réessayer maintenant	Intentar de nuevo ahora
+ Turn	Drehung	Rotation	Giro
+diff --git a/crates/openecraft-i18n/src/catalog/editor/ru.tsv b/crates/openecraft-i18n/src/catalog/editor/ru.tsv
+index a189ea52f28fb3f047a958fdcad4e8182fe351ee..63cbaae4f5e14dd93c70054f5c03346e82fa05bd 100644
+--- a/crates/openecraft-i18n/src/catalog/editor/ru.tsv
++++ b/crates/openecraft-i18n/src/catalog/editor/ru.tsv
+@@ -1232,6 +1232,7 @@ Junction boxes, device connection boxes for fixed equipment and smoke alarms	Р
+ K, Q, MM …	K, Q, MM …
+ Keep	Оставить
+ Keep connections	Сохранять соединения
++Keep indicated span	Оставить указанный участок
+ Keep sub-pages (3.a, 3.1) with the page before	Оставлять подлисты (3.a, 3.1) при предыдущем листе
+ Keep the degree of protection	Сохранять степень защиты
+ Keep the key in the credential store of the system; otherwise it lasts until the editor closes	Хранить ключ в хранилище учётных данных системы; иначе он действует до закрытия редактора
+@@ -1905,6 +1906,7 @@ Plug in card	Установить плату
+ Plugin commands	Команды плагинов
+ Plugins add commands, checks, reports and exports. External plugins are loaded from the folders in the environment variable {} (one subfolder with a plugin.json per plugin).	Плагины добавляют команды, проверки, отчёты и экспорты. Внешние плагины загружаются из папок, указанных в переменной среды {} (по одной вложенной папке с plugin.json на плагин).
+ Plus and minus leads from the modules to the inverter	Плюсовой и минусовой кабели от модулей к инвертору
++Point at a stroke to preview the span · click to trim · Esc to finish	Наведите на линию, чтобы увидеть участок · щелчок — усечь · Esc — завершить
+ Points	Точки
+ Polygon	Многоугольник
+ Polyline	Полилиния
+@@ -2055,6 +2057,7 @@ Remove from the group	Удалить из группы
+ Remove from the harness	Удалить из жгута
+ Remove from the list	Удалить из списка
+ Remove from the station	Удалить из станции
++Remove indicated span	Удалить указанный участок
+ Remove numbers	Удалить номера
+ Remove part	Удалить изделие
+ Remove profile	Удалить профиль
+@@ -2779,6 +2782,7 @@ Total selectivity	Полная селективность
+ Touch screen	Сенсорный экран
+ Transfer project parts to database	Передать изделия проекта в базу данных
+ Translate the project texts; documentation per language	Перевод текстов проекта; документация на каждом языке
++Trim curve	Усечь кривую
+ Try again	Повторить
+ Turn about the vertical, counter-clockwise seen from above (90 °: the fronts face to the right)	Поворот вокруг вертикальной оси, против часовой стрелки при виде сверху (90 °: лицевые стороны обращены вправо)
+ Turn along a vertical conductor	Повернуть вдоль вертикального проводника
+diff --git a/crates/openecraft-i18n/src/catalog/plugins/required.tsv b/crates/openecraft-i18n/src/catalog/plugins/required.tsv
+index 6fd0dc0ee8e0a97f623fa77325bc491cea1f0394..c42d11f9dfe023ebce4ee872d0891043835a3da3 100644
+--- a/crates/openecraft-i18n/src/catalog/plugins/required.tsv
++++ b/crates/openecraft-i18n/src/catalog/plugins/required.tsv
+@@ -684,6 +684,7 @@ Junction paths with links (zero-based pin pairs) and optional directed flag	Knot
+ KBL usage: no end, ring terminal, splice or dangler (empty: none)	KBL-Verwendung: no end, ring terminal, splice oder dangler (leer: keine)	Usage KBL : no end, ring terminal, splice ou dangler (vide : aucun)	Uso KBL: no end, ring terminal, splice o dangler (vacío: ninguno)
+ Keep the connections (default): attached wires stretch, moved wires stay on the connection points and wires they end at; false leaves them	Verbindungen halten (Standard): angeschlossene Verbindungen dehnen sich, verschobene Verbindungen bleiben an den Anschlüssen und Verbindungen, an denen sie enden; false löst sie	Conserver les connexions (par défaut) : les fils raccordés s'étirent, les fils déplacés restent sur les points de raccordement et les fils où ils aboutissent ; false les détache	Mantener las conexiones (predeterminado): los cables conectados se estiran, los cables movidos permanecen en los puntos de conexión y cables donde terminan; false los suelta
+ Keep the degree of protection: heat exchanger or cooling unit instead of filter fans	Schutzart erhalten: Wärmetauscher oder Kühlgerät statt Filterlüfter	Conserver l'indice de protection : échangeur thermique ou climatiseur au lieu de ventilateurs à filtre	Mantener el grado de protección: intercambiador de calor o equipo de refrigeración en lugar de ventiladores con filtro
++Keep the indicated span instead of removing it	Angezeigten Abschnitt behalten statt entfernen	Conserver la portion indiquée au lieu de la supprimer	Conservar el tramo indicado en vez de eliminarlo
+ Keep the instance mounting datum instead of refreshing it from its part	Montagebezug der Instanz beibehalten statt aus dem Artikel zu aktualisieren	Conserver la référence de montage de l’instance au lieu de la mettre à jour depuis l’article	Conservar la referencia de montaje de la instancia en vez de actualizarla desde el artículo
+ Key figures of the project and a list of its device tags	Kennzahlen des Projekts und eine Liste seiner Betriebsmittelkennzeichen	Indicateurs du projet et liste de ses repères d'équipements	Indicadores del proyecto y una lista de sus identificadores de equipos
+ Key figures of the project: pages, symbols, wires, devices, parts, cables and check results	Kennzahlen des Projekts: Seiten, Symbole, Verbindungen, Betriebsmittel, Artikel, Kabel und Prüfergebnisse	Indicateurs du projet : folios, symboles, liaisons, équipements, articles, câbles et résultats de vérification	Indicadores del proyecto: páginas, símbolos, conexiones, equipos, artículos, cables y resultados de la comprobación
+@@ -877,6 +878,7 @@ Markers, comma separated: device, terminal, wire, cable (empty: all)	Beschriftun
+ Marks a panel item as mounted or as a problem, or as open again	Markiert ein Teil als montiert, als Problem oder wieder als offen	Marque un élément comme monté, comme problème ou de nouveau comme ouvert	Marca un elemento como montado, como problema o de nuevo como abierto
+ Marks a routed wire as wired or as a problem, or as open again; the wire is given by its two ends	Markiert einen verlegten Draht als verdrahtet oder als Problem, oder wieder als offen; der Draht wird durch seine beiden Enden angegeben	Marque un fil acheminé comme câblé ou comme problème, ou à nouveau comme ouvert ; le fil est donné par ses deux extrémités	Marca un cable enrutado como cableado o como problema, o de nuevo como pendiente; el cable se indica por sus dos extremos
+ Material: galvanised_steel, stainless_steel, copper, copper_bonded_steel or aluminium	Werkstoff: galvanised_steel, stainless_steel, copper, copper_bonded_steel oder aluminium	Matériau : galvanised_steel, stainless_steel, copper, copper_bonded_steel ou aluminium	Material: galvanised_steel, stainless_steel, copper, copper_bonded_steel o aluminium
++Maximum distance from the stroke in mm (default: 0.1)	Maximaler Abstand zur Linie in mm (Standard: 0,1)	Distance maximale au trait en mm (par défaut : 0,1)	Distancia máxima al trazo en mm (predeterminada: 0,1)
+ Maximum fill of a carrier in percent	Maximale Füllung eines Kabelträgers in Prozent	Remplissage maximal d'un support en pour cent	Llenado máximo de un soporte en porcentaje
+ Maximum operating pressure in bar	Maximaler Betriebsdruck in bar	Pression de service maximale en bar	Presión de servicio máxima en bar
+ Mean cell temperature in °C (default 25)	Mittlere Zelltemperatur in °C (Vorgabe 25)	Température de cellule moyenne en °C (par défaut 25)	Temperatura de célula media en °C (por defecto 25)
+@@ -1793,6 +1795,7 @@ Town of the site	Ort des Standorts	Ville du site	Localidad del emplazamiento
+ Traces local drawn routes between exact connection points, including interruption points	Verfolgt lokale gezeichnete Wege zwischen genauen Anschlusspunkten einschließlich Abbruchstellen	Trace les chemins locaux dessinés entre les points de connexion exacts, y compris les points d’interruption	Traza rutas locales dibujadas entre puntos de conexión exactos, incluidos los puntos de interrupción
+ Translated line	Übersetzte Zeile	Ligne traduite	Línea traducida
+ Turn about the origin in degrees, counter-clockwise	Drehung um den Ursprung in Grad, gegen den Uhrzeigersinn	Rotation autour de l'origine en degrés, dans le sens antihoraire	Giro alrededor del origen en grados, en sentido antihorario
++Trims a user symbol stroke at the crossings around the indicated point	Stutzt eine Linie eines Benutzersymbols an den Schnittpunkten beiderseits des angegebenen Punkts	Ajuste un trait de symbole utilisateur aux intersections de part et d’autre du point indiqué	Recorta un trazo del símbolo de usuario en las intersecciones a ambos lados del punto indicado
+ Turn about the vertical in degrees, counter-clockwise seen from above	Drehung um die Senkrechte in Grad, von oben gesehen gegen den Uhrzeigersinn	Rotation autour de la verticale en degrés, dans le sens antihoraire vu de dessus	Giro alrededor de la vertical en grados, en sentido antihorario visto desde arriba
+ Turn about the vertical in degrees, counter-clockwise seen from above (90: the fronts face to the right)	Drehung um die Senkrechte in Grad, von oben gesehen gegen den Uhrzeigersinn (90: die Fronten zeigen nach rechts)	Rotation autour de la verticale en degrés, dans le sens antihoraire vu d'en haut (90 : les façades sont tournées vers la droite)	Giro alrededor de la vertical en grados, en sentido antihorario visto desde arriba (90: los frentes miran a la derecha)
+ Turns the value a property's format computes into the object's own value (one undo step); reset_property lets the format apply again	Macht den Wert, den das Format einer Eigenschaft berechnet, zum eigenen Wert des Objekts (ein Rückgängig-Schritt); reset_property lässt das Format wieder gelten	Fait de la valeur que calcule le format d'une propriété la valeur propre de l'objet (une seule étape d'annulation) ; reset_property rétablit le format	Convierte el valor que calcula el formato de una propiedad en el valor propio del objeto (un solo paso de deshacer); reset_property vuelve a aplicar el formato
+diff --git a/crates/openecraft-i18n/src/catalog/plugins/ru.tsv b/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
+index 9129f350d65aaad7b732288ae8ec3ac716017025..aca80a7a4b07c6277cba1549fd4f3a7adc6686d7 100644
+--- a/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
++++ b/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
+@@ -436,6 +436,7 @@ Jumper number	Номер перемычки
+ Jumper number (terminals with the same number are bridged); 0 removes it	Номер перемычки (клеммы с одинаковым номером соединены перемычкой); 0 удаляет его
+ Keep the connections (default): attached wires stretch, moved wires stay on the connection points and wires they end at; false leaves them	Сохранять соединения (по умолчанию): присоединённые провода растягиваются, перемещаемые провода остаются на точках подключения и проводах, где они заканчиваются; false отсоединяет их
+ Keep the degree of protection: heat exchanger or cooling unit instead of filter fans	Сохранить степень защиты: теплообменник или холодильный агрегат вместо вентиляторов с фильтром
++Keep the indicated span instead of removing it	Оставить указанный участок вместо его удаления
+ Key figures of the project and a list of its device tags	Ключевые показатели проекта и список обозначений его устройств
+ Key figures of the project: pages, symbols, wires, devices, parts, cables and check results	Ключевые показатели проекта: листы, символы, провода, устройства, изделия, кабели и результаты проверок
+ Key of the item: its name; project for the plot style table	Ключ элемента: его имя; project для таблицы стилей печати
+@@ -575,6 +576,7 @@ Markers, comma separated: device, terminal, wire, cable (empty: all)	Марке
+ Marks a panel item as mounted or as a problem, or as open again	Отмечает элемент компоновки как смонтированный, как проблемный или снова как открытый
+ Marks a routed wire as wired or as a problem, or as open again; the wire is given by its two ends	Отмечает проложенный провод как смонтированный, как проблему или снова как открытый; провод задаётся двумя его концами
+ Material: galvanised_steel, stainless_steel, copper, copper_bonded_steel or aluminium	Материал: galvanised_steel, stainless_steel, copper, copper_bonded_steel или aluminium
++Maximum distance from the stroke in mm (default: 0.1)	Максимальное расстояние до линии в мм (по умолчанию: 0,1)
+ Maximum fill of a carrier in percent	Максимальное заполнение кабельной конструкции в процентах
+ Maximum operating pressure in bar	Максимальное рабочее давление в bar
+ Measuring range or set point	Диапазон измерения или уставка
+@@ -1184,6 +1186,7 @@ Top edge on the face in mm	Верхний край на поверхности 
+ Top edge on the mounting plate in mm	Верхний край на монтажной панели в мм
+ Translated line	Переведённая строка
+ Turn about the origin in degrees, counter-clockwise	Поворот вокруг начала координат в градусах, против часовой стрелки
++Trims a user symbol stroke at the crossings around the indicated point	Усекает линию пользовательского символа по пересечениям с обеих сторон указанной точки
+ Turn about the vertical in degrees, counter-clockwise seen from above (90: the fronts face to the right)	Поворот вокруг вертикальной оси в градусах, против часовой стрелки при виде сверху (90: лицевые стороны обращены вправо)
+ Two wires at a connection point share a twin ferrule	Два провода в точке подключения получают общий двойной наконечник
+ Unit, e.g. A	Единица, например A
+diff --git a/crates/openecraft-model/src/symlib.rs b/crates/openecraft-model/src/symlib.rs
+index b354a9337bc635480a3603720b53865e7e06b0af..46e045f938676e7a30dbe48edbac46fdf8c32f9a 100644
+--- a/crates/openecraft-model/src/symlib.rs
++++ b/crates/openecraft-model/src/symlib.rs
+@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
+ pub use crate::model::symlib::{UserPin, UserSymbol};
+ pub mod ema;
+ mod front_view;
++pub mod trim;
+ 
+ /// Keys of user symbols start with this prefix.
+ pub const PREFIX: &str = "user:";
+diff --git a/crates/openecraft-model/src/symlib/trim.rs b/crates/openecraft-model/src/symlib/trim.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9184a082eac61a38125af5fa12c43e223fda96a4
+--- /dev/null
++++ b/crates/openecraft-model/src/symlib/trim.rs
+@@ -0,0 +1,398 @@
++//! Trimming of symbol strokes at their intersections with other strokes.
++
++use std::borrow::Cow;
++
++use crate::geom::{p, CircularArc, P};
++use crate::symbols::Prim;
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub enum TrimMode {
++    #[default]
++    Remove,
++    Keep,
++}
++
++/// The indicated span, its endpoints, and the replacement at the original draw order.
++#[derive(Debug)]
++pub struct TrimPlan {
++    index: usize,
++    pub section: Prim,
++    pub ends: [P; 2],
++    replacement: Vec<Prim>,
++}
++
++impl TrimPlan {
++    /// Apply to the same strokes used to make the plan.
++    pub fn apply(self, prims: &mut Vec<Prim>) -> usize {
++        let count = self.replacement.len();
++        prims.splice(self.index..=self.index, self.replacement);
++        count
++    }
++}
++
++#[derive(Clone, Copy)]
++struct Segment(P, P);
++
++fn dot(a: P, b: P) -> f64 {
++    f64::from(a.x) * f64::from(b.x) + f64::from(a.y) * f64::from(b.y)
++}
++
++fn cross(a: P, b: P) -> f64 {
++    dot(p(-a.y, a.x), b)
++}
++
++impl Segment {
++    fn at(self, t: f32) -> P {
++        self.0 + (self.1 - self.0) * t
++    }
++
++    fn project(self, q: P) -> f32 {
++        let d = self.1 - self.0;
++        let length = dot(d, d);
++        if length == 0.0 {
++            0.0
++        } else {
++            (dot(q - self.0, d) / length).clamp(0.0, 1.0) as f32
++        }
++    }
++}
++
++// Each polyline edge occupies one unit; a circular contour occupies [0, 1].
++enum Contour<'a> {
++    Poly { points: Cow<'a, [P]>, closed: bool },
++    Round { arc: CircularArc, closed: bool },
++}
++
++impl<'a> Contour<'a> {
++    fn of(prim: &'a Prim) -> Option<Self> {
++        match prim {
++            Prim::Line { a, b, .. } => Some(Self::Poly {
++                points: Cow::Owned(vec![*a, *b]),
++                closed: false,
++            }),
++            Prim::Poly {
++                pts,
++                closed,
++                fill: false,
++            }
++            | Prim::Path {
++                pts,
++                closed,
++                fill: false,
++                ..
++            } if pts.len() >= 2 => {
++                let mut points = Cow::Borrowed(pts.as_slice());
++                if pts.windows(2).any(|ab| ab[0] == ab[1]) {
++                    points.to_mut().dedup();
++                }
++                if *closed && points.len() > 2 && points.first() == points.last() {
++                    points.to_mut().pop();
++                }
++                let closed = *closed && points.len() > 2;
++                (points.len() >= 2).then_some(Self::Poly { points, closed })
++            }
++            Prim::Circle {
++                c, r, fill: false, ..
++            } if *r > 0.0 => Some(Self::Round {
++                arc: CircularArc {
++                    c: *c,
++                    r: *r,
++                    start: 0.0,
++                    sweep: 360.0,
++                },
++                closed: true,
++            }),
++            Prim::Arc { arc, .. }
++                if arc.r > 0.0 && arc.sweep.abs() > 0.0 && arc.sweep.abs() <= 360.0 =>
++            {
++                Some(Self::Round {
++                    arc: *arc,
++                    closed: arc.sweep.abs() == 360.0,
++                })
++            }
++            _ => None,
++        }
++    }
++
++    fn domain(&self) -> (f32, bool) {
++        match self {
++            Self::Poly { points, closed } => {
++                ((points.len() - usize::from(!closed)) as f32, *closed)
++            }
++            Self::Round { closed, .. } => (1.0, *closed),
++        }
++    }
++
++    fn segments(points: &[P], closed: bool) -> impl Iterator<Item = Segment> + '_ {
++        let n = points.len() - usize::from(!closed);
++        (0..n).map(|i| Segment(points[i], points[(i + 1) % points.len()]))
++    }
++
++    fn nearest(&self, q: P) -> Option<(f32, f32)> {
++        match self {
++            Self::Poly { points, closed } => Self::segments(points, *closed)
++                .enumerate()
++                .filter(|(_, s)| s.0 != s.1)
++                .map(|(i, s)| {
++                    let t = s.project(q);
++                    (i as f32 + t, q.dist(s.at(t)))
++                })
++                .min_by(|a, b| a.1.total_cmp(&b.1)),
++            Self::Round { arc, .. } => {
++                let t = arc.nearest_parameter(q);
++                let distance = if arc.parameter(q) <= 1.0 {
++                    (q.dist(arc.c) - arc.r).abs()
++                } else {
++                    q.dist(arc.point(t))
++                };
++                Some((t, distance))
++            }
++        }
++    }
++
++    fn point(&self, t: f32) -> P {
++        match self {
++            Self::Poly { points, .. } => {
++                let i = t.floor() as usize % points.len();
++                Segment(points[i], points[(i + 1) % points.len()]).at(t.fract())
++            }
++            Self::Round { arc, .. } => arc.point(t),
++        }
++    }
++
++    fn fragment(&self, prim: &Prim, from: f32, to: f32) -> Prim {
++        if let Self::Round { arc, .. } = self {
++            let color = match prim {
++                Prim::Circle { color, .. } | Prim::Arc { color, .. } => *color,
++                _ => unreachable!("a circular contour comes from a circle or an arc"),
++            };
++            return Prim::Arc {
++                arc: arc.section(from, to),
++                color,
++            };
++        }
++        let start = self.point(from);
++        let end = self.point(to);
++        if let Prim::Line { dashed, .. } = prim {
++            return Prim::Line {
++                a: start,
++                b: end,
++                dashed: *dashed,
++            };
++        }
++        let mut pts = vec![start];
++        for i in from.floor() as usize + 1..to.ceil() as usize {
++            pts.push(self.point(i as f32));
++        }
++        pts.push(end);
++        pts.dedup();
++        match prim {
++            Prim::Path {
++                color,
++                width,
++                dashed,
++                ..
++            } => Prim::Path {
++                pts,
++                closed: false,
++                fill: false,
++                color: *color,
++                width: *width,
++                dashed: *dashed,
++            },
++            _ => Prim::Poly {
++                pts,
++                closed: false,
++                fill: false,
++            },
++        }
++    }
++
++    fn cuts(&self, other: &Self, mut add: impl FnMut(f32)) {
++        match (self, other) {
++            (
++                Self::Poly { points, closed },
++                Self::Poly {
++                    points: other,
++                    closed: other_closed,
++                },
++            ) => {
++                for (i, a) in Self::segments(points, *closed).enumerate() {
++                    for b in Self::segments(other, *other_closed) {
++                        if let Some(t) = crossing(a, b) {
++                            add(i as f32 + t);
++                        }
++                    }
++                }
++            }
++            (Self::Poly { points, closed }, Self::Round { arc, .. }) => {
++                for (i, s) in Self::segments(points, *closed).enumerate() {
++                    for t in segment_circle(s, *arc).into_iter().flatten() {
++                        if arc_parameter(*arc, s.at(t)).is_some() {
++                            add(i as f32 + t);
++                        }
++                    }
++                }
++            }
++            (Self::Round { arc, .. }, Self::Poly { points, closed }) => {
++                for s in Self::segments(points, *closed) {
++                    for t in segment_circle(s, *arc).into_iter().flatten() {
++                        if let Some(t) = arc_parameter(*arc, s.at(t)) {
++                            add(t);
++                        }
++                    }
++                }
++            }
++            (Self::Round { arc, .. }, Self::Round { arc: other, .. }) => {
++                for q in circle_crossings(*arc, *other).into_iter().flatten() {
++                    if let (Some(t), Some(_)) = (arc_parameter(*arc, q), arc_parameter(*other, q)) {
++                        add(t);
++                    }
++                }
++            }
++        }
++    }
++}
++
++const PARAM_EPS: f32 = 1e-6;
++
++fn unit(t: f64) -> Option<f32> {
++    let eps = f64::from(PARAM_EPS);
++    (-eps..=1.0 + eps)
++        .contains(&t)
++        .then_some(t.clamp(0.0, 1.0) as f32)
++}
++
++fn arc_parameter(arc: CircularArc, q: P) -> Option<f32> {
++    let endpoint_eps = arc.r * (8.0 * f32::EPSILON);
++    if q.dist(arc.point(0.0)) <= endpoint_eps {
++        return Some(0.0);
++    }
++    if q.dist(arc.point(1.0)) <= endpoint_eps {
++        return Some(1.0);
++    }
++    unit(f64::from(arc.parameter(q)))
++}
++
++fn crossing(a: Segment, b: Segment) -> Option<f32> {
++    let (u, v, d) = (a.1 - a.0, b.1 - b.0, b.0 - a.0);
++    let den = cross(u, v);
++    if den.abs() <= 1e-12 * (dot(u, u) * dot(v, v)).sqrt() {
++        return None; // Parallel or overlapping strokes do not define a unique cut.
++    }
++    unit(cross(d, u) / den)?;
++    unit(cross(d, v) / den)
++}
++
++fn segment_circle(s: Segment, arc: CircularArc) -> [Option<f32>; 2] {
++    let (d, v) = (s.1 - s.0, arc.c - s.0);
++    let length2 = dot(d, d);
++    if length2 == 0.0 {
++        return [None; 2];
++    }
++    let r2 = f64::from(arc.r).powi(2);
++    let height2 = r2 - cross(d, v).powi(2) / length2;
++    // The radius and the input points have already been rounded to f32.
++    if height2 <= r2 * f64::from(4.0 * f32::EPSILON) {
++        return [None; 2]; // No crossing at a tangency.
++    }
++    let middle = dot(v, d) / length2;
++    let offset = (height2 / length2).sqrt();
++    [unit(middle - offset), unit(middle + offset)]
++}
++
++fn circle_crossings(a: CircularArc, b: CircularArc) -> [Option<P>; 2] {
++    let d = b.c - a.c;
++    let distance = dot(d, d).sqrt();
++    if distance == 0.0 {
++        return [None; 2];
++    }
++    let (ra, rb) = (f64::from(a.r), f64::from(b.r));
++    let along = (ra * ra - rb * rb + distance * distance) / (2.0 * distance);
++    let height2 = ra * ra - along * along;
++    if height2 <= ra * ra * f64::from(4.0 * f32::EPSILON) {
++        return [None; 2];
++    }
++    let center = a.c + d * (along / distance) as f32;
++    let offset = p(-d.y, d.x) * (height2.sqrt() / distance) as f32;
++    [Some(center - offset), Some(center + offset)]
++}
++
++/// Finds the span under the cursor. Open ends can bound a span, but at least one real
++/// cut is needed (two distinct cuts for a loop). No grid snapping is applied.
++pub fn plan_trim(prims: &[Prim], cursor: P, tolerance: f32, mode: TrimMode) -> Option<TrimPlan> {
++    let (index, contour, at, _) = prims
++        .iter()
++        .enumerate()
++        .filter_map(|(i, prim)| {
++            let contour = Contour::of(prim)?;
++            let (at, distance) = contour.nearest(cursor)?;
++            (distance <= tolerance).then_some((i, contour, at, distance))
++        })
++        .min_by(|a, b| a.3.total_cmp(&b.3))?;
++    let (end, closed) = contour.domain();
++    let normalize = |t: f32| {
++        if closed && t >= end - PARAM_EPS {
++            0.0
++        } else {
++            t
++        }
++    };
++    let mut cuts = Vec::new();
++    for (_, prim) in prims.iter().enumerate().filter(|(i, _)| *i != index) {
++        if let Some(other) = Contour::of(prim) {
++            contour.cuts(&other, |t| cuts.push(normalize(t)));
++        }
++    }
++    if !closed {
++        cuts.retain(|t| *t > PARAM_EPS && *t < end - PARAM_EPS);
++    }
++    cuts.sort_by(f32::total_cmp);
++    cuts.dedup_by(|a, b| (*a - *b).abs() <= PARAM_EPS);
++    let required_cuts = if closed { 2 } else { 1 };
++    if cuts.len() < required_cuts {
++        return None;
++    }
++    let at = normalize(at);
++    let next = cuts.partition_point(|t| *t <= at);
++    let from = if next > 0 {
++        cuts[next - 1]
++    } else if closed {
++        cuts[cuts.len() - 1] - end
++    } else {
++        0.0
++    };
++    let to = cuts
++        .get(next)
++        .copied()
++        .unwrap_or(if closed { cuts[0] + end } else { end });
++    if (next != 0 && at - from <= PARAM_EPS) || (next < cuts.len() && to - at <= PARAM_EPS) {
++        return None;
++    }
++    // Shift intervals across the seam to non-negative parameters before slicing.
++    let (from, to) = if from < 0.0 {
++        (from + end, to + end)
++    } else {
++        (from, to)
++    };
++    let fragment = |a, b| contour.fragment(&prims[index], a, b);
++    let section = fragment(from, to);
++    let replacement = match mode {
++        TrimMode::Keep => vec![section.clone()],
++        TrimMode::Remove if closed => vec![fragment(to, from + end)],
++        TrimMode::Remove => [(0.0, from), (to, end)]
++            .into_iter()
++            .filter(|(a, b)| b - a > PARAM_EPS)
++            .map(|(a, b)| fragment(a, b))
++            .collect(),
++    };
++    Some(TrimPlan {
++        index,
++        section,
++        ends: [contour.point(from), contour.point(to)],
++        replacement,
++    })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/openecraft-model/src/symlib/trim/tests.rs b/crates/openecraft-model/src/symlib/trim/tests.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b00d6bfbe8ba4845f9952c3125e97d25e861f85
+--- /dev/null
++++ b/crates/openecraft-model/src/symlib/trim/tests.rs
+@@ -0,0 +1,217 @@
++use super::*;
++
++#[test]
++fn circular_touches_do_not_turn_into_cuts_after_rounding() {
++    let circle = circle(0.0, p(1.0, 2.0).len());
++    let tangent = line((5.0, 0.0), (-3.0, 4.0));
++    assert!(plan_trim(&[circle, tangent], p(-1.0, -2.0), 0.01, TrimMode::Remove).is_none());
++}
++
++#[test]
++fn an_arc_cannot_be_cut_again_only_at_the_endpoints_of_the_old_cut() {
++    let mut prims = vec![circle(0.0, 16.0), line((-15.5, -17.0), (-15.5, 17.0))];
++    plan_trim(&prims, p(16.0, 0.0), 0.01, TrimMode::Remove).unwrap().apply(&mut prims);
++    assert!(plan_trim(&prims, p(-16.0, 0.0), 0.01, TrimMode::Remove).is_none());
++}
++
++#[test]
++fn exact_hits_on_circles_need_no_pick_tolerance() {
++    let prims = [circle(0.0, 4.0), line((-5.0, 0.0), (5.0, 0.0))];
++    assert!(plan_trim(&prims, p(0.0, -4.0), 0.0, TrimMode::Remove).is_some());
++}
++use crate::model::Project;
++use crate::symlib::{SymbolLibrary, UserSymbol};
++
++fn line(a: (f32, f32), b: (f32, f32)) -> Prim {
++    Prim::Line {
++        a: p(a.0, a.1),
++        b: p(b.0, b.1),
++        dashed: false,
++    }
++}
++
++fn circle(x: f32, r: f32) -> Prim {
++    Prim::Circle {
++        c: p(x, 0.0),
++        r,
++        fill: false,
++        color: Some([0, 100, 150]),
++    }
++}
++
++#[test]
++fn line_preview_and_result_share_the_unsnapped_crossings() {
++    let mut prims = vec![
++        Prim::Path {
++            pts: vec![p(0.0, 0.0), p(10.0, 0.0)],
++            closed: false,
++            fill: false,
++            color: Some([0, 128, 255]),
++            width: 0.25,
++            dashed: true,
++        },
++        line((2.25, -2.0), (2.25, 2.0)),
++        line((7.75, -2.0), (7.75, 2.0)),
++    ];
++    let result = |pts| Prim::Path {
++        pts,
++        closed: false,
++        fill: false,
++        color: Some([0, 128, 255]),
++        width: 0.25,
++        dashed: true,
++    };
++    let plan = plan_trim(&prims, p(4.0, 0.0), 0.1, TrimMode::Remove).unwrap();
++    assert_eq!(plan.section, result(vec![p(2.25, 0.0), p(7.75, 0.0)]));
++    let original = prims.clone();
++    assert_eq!(plan.apply(&mut prims), 2);
++    assert_eq!(prims[0], result(vec![p(0.0, 0.0), p(2.25, 0.0)]));
++    assert_eq!(prims[1], result(vec![p(7.75, 0.0), p(10.0, 0.0)]));
++    assert_eq!(prims[2..], original[1..]);
++    let plan = plan_trim(&original, p(1.0, 0.0), 0.1, TrimMode::Remove).unwrap();
++    assert_eq!(plan.ends, [p(0.0, 0.0), p(2.25, 0.0)]);
++    let plan = plan_trim(&original, p(4.0, 0.0), 0.1, TrimMode::Keep).unwrap();
++    assert_eq!(plan.replacement, [plan.section]);
++}
++
++#[test]
++fn square_opens_into_one_polyline_even_at_the_closing_vertex() {
++    let outline = Prim::Poly {
++        pts: vec![p(0.0, 0.0), p(8.0, 0.0), p(8.0, 8.0), p(0.0, 8.0)],
++        closed: true,
++        fill: false,
++    };
++    let mut prims = vec![
++        outline,
++        line((2.0, -2.0), (2.0, 2.0)),
++        line((-2.0, 2.0), (2.0, 2.0)),
++    ];
++    let plan = plan_trim(&prims, p(0.0, 1.0), 0.1, TrimMode::Remove).unwrap();
++    assert_eq!(
++        plan.section,
++        Prim::Poly {
++            pts: vec![p(0.0, 2.0), p(0.0, 0.0), p(2.0, 0.0)],
++            closed: false,
++            fill: false
++        }
++    );
++    assert_eq!(plan.apply(&mut prims), 1);
++    assert_eq!(
++        prims[0],
++        Prim::Poly {
++            pts: vec![
++                p(2.0, 0.0),
++                p(8.0, 0.0),
++                p(8.0, 8.0),
++                p(0.0, 8.0),
++                p(0.0, 2.0)
++            ],
++            closed: false,
++            fill: false
++        }
++    );
++}
++
++#[test]
++fn circle_cut_through_zero_leaves_a_native_large_or_small_arc() {
++    let prims = vec![circle(0.0, 4.0), line((2.0, -5.0), (2.0, 5.0))];
++    for (cursor, expected) in [(p(4.0, 0.0), 240.0), (p(-4.0, 0.0), 120.0)] {
++        let plan = plan_trim(&prims, cursor, 0.1, TrimMode::Remove).unwrap();
++        let mut edited = prims.clone();
++        assert_eq!(plan.apply(&mut edited), 1);
++        let Prim::Arc { arc, color } = edited[0] else {
++            panic!("expected a native arc")
++        };
++        assert_eq!(color, Some([0, 100, 150]));
++        assert!((arc.sweep - expected).abs() < 0.001);
++        assert!((arc.point(0.0).x - 2.0).abs() < 0.001);
++        assert!((arc.point(1.0).x - 2.0).abs() < 0.001);
++        let lib = SymbolLibrary {
++            symbols: vec![UserSymbol {
++                key: "user:arc".into(),
++                prims: edited,
++                ..Default::default()
++            }],
++        };
++        let mut project = Project::default();
++        project.symbols.extend(lib.symbols.clone());
++        assert_eq!(
++            Project::from_json(&project.to_json())
++                .unwrap()
++                .symbols
++                .as_slice(),
++            lib.symbols.as_slice()
++        );
++        let reloaded = SymbolLibrary::from_json(&serde_json::to_string(&lib).unwrap()).unwrap();
++        assert_eq!(reloaded, lib);
++    }
++}
++
++#[test]
++fn clockwise_arc_uses_only_crossings_on_both_curves() {
++    let arc = CircularArc {
++        c: p(0.0, 0.0),
++        r: 4.0,
++        start: 45.0,
++        sweep: -180.0,
++    };
++    let mut prims = vec![Prim::Arc { arc, color: None }, circle(4.0, 4.0)];
++    let plan = plan_trim(&prims, arc.point(0.85), 0.1, TrimMode::Remove).unwrap();
++    assert_eq!(plan.apply(&mut prims), 1);
++    let Prim::Arc { arc: kept, .. } = prims[0] else {
++        panic!("expected a native arc")
++    };
++    assert!((kept.sweep + 105.0).abs() < 0.001);
++    assert_eq!(kept.point(0.0), arc.point(0.0));
++    assert!(kept.point(1.0).dist(p(2.0, 12.0_f32.sqrt())) < 0.001);
++}
++
++#[test]
++fn closed_strokes_without_two_distinct_cuts_and_filled_targets_stay_unchanged() {
++    for cutter in [line((4.0, -5.0), (4.0, 5.0)), line((0.0, 0.0), (5.0, 0.0))] {
++        assert!(plan_trim(
++            &[circle(0.0, 4.0), cutter],
++            p(-4.0, 0.0),
++            0.1,
++            TrimMode::Remove
++        )
++        .is_none());
++    }
++    let filled = Prim::Circle {
++        c: p(0.0, 0.0),
++        r: 4.0,
++        color: None,
++        fill: true,
++    };
++    assert!(plan_trim(
++        &[filled, line((0.0, -5.0), (0.0, 5.0))],
++        p(-4.0, 0.0),
++        0.1,
++        TrimMode::Remove
++    )
++    .is_none());
++    assert!(plan_trim(
++        &[line((0.0, 0.0), (5.0, 0.0))],
++        p(2.0, 0.0),
++        0.1,
++        TrimMode::Remove
++    )
++    .is_none());
++}
++
++#[test]
++fn repeated_closing_vertex_does_not_count_as_two_cuts() {
++    let outline = Prim::Poly {
++        pts: vec![
++            p(0.0, 0.0),
++            p(8.0, 0.0),
++            p(8.0, 8.0),
++            p(0.0, 8.0),
++            p(0.0, 0.0),
++        ],
++        closed: true,
++        fill: false,
++    };
++    let cutter = line((-2.0, -2.0), (2.0, 2.0));
++    assert!(plan_trim(&[outline, cutter], p(4.0, 0.0), 0.1, TrimMode::Remove).is_none());
++}
+diff --git a/crates/openecraft-panes/src/app/symbol_editor.rs b/crates/openecraft-panes/src/app/symbol_editor.rs
+index 8bba3f16abdc798af880d577d8bacd400f5025da..b28c093e4105058f8ad4f6eb82553490bf91af61 100644
+--- a/crates/openecraft-panes/src/app/symbol_editor.rs
++++ b/crates/openecraft-panes/src/app/symbol_editor.rs
+@@ -13,6 +13,7 @@ use openecraft_core::properties::{self, ObjectClass};
+ use openecraft_core::render::{self, Draw, Ink, VAnchor};
+ use openecraft_core::symbols::{Anchor, BlockAlign, BlockRow, FieldKind, Func, PictureSource, PlcPoint, Prim, PropertyBlock};
+ use openecraft_core::symlib::{self, Hit, UserPin, UserSymbol, DRAW_SNAP};
++use openecraft_core::symlib::trim::{plan_trim, TrimMode};
+ use crate::handles::{Handle, Handles, Turn};
+ use egui::{pos2, vec2, Key, PointerButton, Pos2, RichText, Sense, Stroke};
+ 
+@@ -32,6 +33,7 @@ pub enum SymTool {
+     LabelField,
+     AttributeBlock,
+     PartPicture,
++    Trim,
+ }
+ 
+ impl SymTool {
+@@ -57,6 +59,7 @@ pub struct SymbolEditor {
+     pub show_properties: bool,
+     pub fit_pending: bool,
+     pub tool: SymTool,
++    pub trim_mode: TrimMode,
+     start: Option<P>,
+     hit: Option<Hit>,
+     /// Pointer position of the running drag (symbol coordinates, snapped).
+@@ -77,7 +80,7 @@ pub struct SymbolEditor {
+ 
+ impl Default for SymbolEditor {
+     fn default() -> Self {
+-        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
++        SymbolEditor { open: false, sel: None, show_library: true, show_properties: true, fit_pending: true, tool: SymTool::Select, trim_mode: TrimMode::default(), start: None, hit: None, drag: None, grip: None, turning: None, text: "Text".into(), zoom: DEFAULT_ZOOM, min_zoom: MIN_ZOOM, pan: egui::Vec2::ZERO }
+     }
+ }
+ 
+@@ -114,6 +117,10 @@ impl SymbolEditor {
+     pub fn set_tool(&mut self, t: SymTool) {
+         self.tool = t;
+         self.start = None;
++        if t == SymTool::Trim {
++            self.hit = None;
++            self.stop_drag();
++        }
+     }
+ }
+ 
+@@ -690,6 +697,18 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
+ 
+     // Mouse (not while fingers navigate)
+     let clicked = resp.clicked_by(PointerButton::Primary);
++    let trim_preview = if se.tool == SymTool::Trim && !navigating {
++        let at = if clicked { resp.interact_pointer_pos().map(to_mm) } else { ptr };
++        match at.and_then(|q| plan_trim(&u.prims, q, 6.0 / zoom, se.trim_mode)) {
++            Some(plan) if clicked => {
++                plan.apply(&mut u.prims);
++                None
++            }
++            plan => plan,
++        }
++    } else {
++        None
++    };
+     match (se.tool, snapped) {
+         _ if navigating => {}
+         (SymTool::Select, _) => select(ui, se, u, &resp, (to_mm, to_screen), (ptr, clicked)),
+@@ -739,6 +758,17 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
+     }
+     draw_handles(ui, se, u, &painter, &pal, to_screen, resp.hover_pos());
+     draw_pins(&mut d, u, se.hit);
++    if let Some(plan) = trim_preview {
++        let ink = match se.trim_mode {
++            TrimMode::Remove => Ink::Error,
++            TrimMode::Keep => Ink::Highlight,
++        };
++        let mut section = plan.section;
++        if let Prim::Line { dashed, .. } | Prim::Path { dashed, .. } = &mut section {
++            *dashed = false;
++        }
++        render::draw_prims(&mut d, &[section], &inst, ink);
++    }
+     // Previews
+     let mut g = EguiDraw { painter: &painter, origin, zoom: se.zoom, pal: &pal, force: Some(Ink::Ghost), mirror: None, textures: None, links: Vec::new() };
+     if let (Some(a), Some(q)) = (se.start, snapped) {
+@@ -749,7 +779,7 @@ pub fn canvas(ui: &mut egui::Ui, se: &mut SymbolEditor, u: &mut UserSymbol) -> e
+             _ => {}
+         }
+     }
+-    if let (Some(q), true) = (snapped, se.tool != SymTool::Select) {
++    if let (Some(q), true) = (snapped, !matches!(se.tool, SymTool::Select | SymTool::Trim)) {
+         let c = pos2(origin.x + q.x * se.zoom, origin.y + q.y * se.zoom);
+         painter.circle_stroke(c, 3.0, Stroke::new(1.0, pal.ghost));
+     }
+diff --git a/crates/openecraft-panes/src/app/symbol_editor/tests.rs b/crates/openecraft-panes/src/app/symbol_editor/tests.rs
+index bfdea2f320d34067314fa8203f43a3550b63dd19..62a6d582ef50ff08de35118c8bb1c25931068581 100644
+--- a/crates/openecraft-panes/src/app/symbol_editor/tests.rs
++++ b/crates/openecraft-panes/src/app/symbol_editor/tests.rs
+@@ -71,3 +71,81 @@ fn the_wheel_can_return_to_a_fit_below_the_normal_minimum_zoom() {
+     assert!(closer > fit && closer < MIN_ZOOM);
+     assert!((frame(vec![wheel(-1.0)]) - fit).abs() < 1e-6);
+ }
++
++#[test]
++fn trim_canvas_colors_only_the_span_that_the_click_removes() {
++    let ctx = egui::Context::default();
++    let mut editor = SymbolEditor {
++        tool: SymTool::Trim,
++        fit_pending: false,
++        zoom: 10.0,
++        ..Default::default()
++    };
++    let line = |a, b| Prim::Line {
++        a,
++        b,
++        dashed: false,
++    };
++    let mut symbol = UserSymbol {
++        prims: vec![
++            line(p(-8.0, 0.0), p(8.0, 0.0)),
++            line(p(-3.0, -4.0), p(-3.0, 4.0)),
++            line(p(3.0, -4.0), p(3.0, 4.0)),
++        ],
++        ..Default::default()
++    };
++    let original = symbol.clone();
++    let frame = |editor: &mut SymbolEditor, symbol: &mut UserSymbol, events| {
++        let mut origin = Pos2::ZERO;
++        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 450.0)));
++        let mut output = ctx.run_ui(
++            RawInput {
++                screen_rect,
++                events,
++                ..Default::default()
++            },
++            |ui| {
++                origin = canvas(ui, editor, symbol).center();
++            },
++        );
++        output.textures_delta.clear();
++        (origin, output.shapes)
++    };
++    let (at, _) = frame(&mut editor, &mut symbol, vec![]);
++    let (_, hover) = frame(&mut editor, &mut symbol, vec![Event::PointerMoved(at)]);
++    let red = Palette::new(ctx.style_of(ctx.theme()).visuals.dark_mode).error;
++    let mut lines = hover.iter().filter_map(|s| match s.shape {
++        egui::Shape::LineSegment { points, stroke } if stroke.color == red => Some(points),
++        _ => None,
++    });
++    assert_eq!(
++        lines.next(),
++        Some([at - vec2(30.0, 0.0), at + vec2(30.0, 0.0)])
++    );
++    assert_eq!(lines.next(), None);
++    assert!(!hover
++        .iter()
++        .any(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.stroke.color == red)));
++    assert_eq!(symbol, original, "hover does not edit");
++    for pressed in [true, false] {
++        frame(
++            &mut editor,
++            &mut symbol,
++            vec![Event::PointerButton {
++                pos: at,
++                button: PointerButton::Primary,
++                pressed,
++                modifiers: Modifiers::NONE,
++            }],
++        );
++    }
++    assert_eq!(
++        symbol.prims[..2],
++        [
++            line(p(-8.0, 0.0), p(-3.0, 0.0)),
++            line(p(3.0, 0.0), p(8.0, 0.0)),
++        ]
++    );
++    assert_eq!(symbol.prims[2..], original.prims[1..]);
++    assert_eq!(editor.tool, SymTool::Trim);
++}
+diff --git a/crates/openecraft-ui/src/icons.rs b/crates/openecraft-ui/src/icons.rs
+index 188ad5c3d26352fef4c433dd1c1046b8d01f4fb7..3b167b52d1341e35657e1fde9fddd04869b2c223 100644
+--- a/crates/openecraft-ui/src/icons.rs
++++ b/crates/openecraft-ui/src/icons.rs
+@@ -30,6 +30,7 @@ pub enum Icon {
+     Undo,
+     Redo,
+     Cut,
++    TrimCurve,
+     Copy,
+     Paste,
+     Delete,
+@@ -200,9 +201,9 @@ pub enum Icon {
+ 
+ impl Icon {
+     /// Every icon, for the tests.
+-    pub const ALL: [Icon; 183] = [
++    pub const ALL: [Icon; 184] = [
+         Icon::File, Icon::FileNew, Icon::FolderOpen, Icon::Save, Icon::SaveAs, Icon::Download, Icon::Upload, Icon::Print, Icon::Template,
+-        Icon::Info, Icon::Settings, Icon::Help, Icon::Quit, Icon::Home, Icon::Undo, Icon::Redo, Icon::Cut, Icon::Copy, Icon::Paste,
++        Icon::Info, Icon::Settings, Icon::Help, Icon::Quit, Icon::Home, Icon::Undo, Icon::Redo, Icon::Cut, Icon::TrimCurve, Icon::Copy, Icon::Paste,
+         Icon::Delete, Icon::Rotate, Icon::Mirror, Icon::Align, Icon::Distribute, Icon::Move, Icon::MultiCopy, Icon::Find, Icon::Select,
+         Icon::SelectAll, Icon::PageProperties, Icon::Renumber, Icon::Previous, Icon::Next, Icon::Report, Icon::Table, Icon::Symbol,
+         Icon::Device, Icon::InsertCenter, Icon::Wire, Icon::ConnDef, Icon::Junction, Icon::Corner, Icon::Crossing, Icon::Bridge, Icon::CableDef, Icon::Interruption, Icon::Potential, Icon::Macro,
+@@ -278,6 +279,7 @@ impl Icon {
+             Icon::Undo => "M 3.5 7 10 7 12 8 13 10 13 13 ; M 6.5 4 3.5 7 6.5 10",
+             Icon::Redo => "M 12.5 7 6 7 4 8 3 10 3 13 ; M 9.5 4 12.5 7 9.5 10",
+             Icon::Cut => "C 4.5 12 2 ; C 11.5 12 2 ; M 5.8 10.4 11.5 2 ; M 10.2 10.4 4.5 2",
++            Icon::TrimCurve => "M 4.5 3 4.5 13 ; M 11.5 3 11.5 13 ; M 1 8 4.5 8 ; M 6 8 7 8 ; M 9 8 10 8 ; M 11.5 8 15 8",
+             Icon::Copy => "R 5 5 9 9 ; M 2 11 2 2 11 2",
+             Icon::Paste => "R 3 3 10 11.5 ; R 5.5 1.5 5 3",
+             Icon::Delete => "M 2.5 4 13.5 4 ; M 6 4 6 2 10 2 10 4 ; P 4 4 12 4 11 14.5 5 14.5 ; M 7 7 7 12 ; M 9 7 9 12",
+diff --git a/docs/de/features/symbols.md b/docs/de/features/symbols.md
+index 107c50cb9b1f00dd200c2a2a95e47a079b13decc..535225f431b920f29e3854ebcfe2679e4c01c53b 100644
+--- a/docs/de/features/symbols.md
++++ b/docs/de/features/symbols.md
+@@ -73,6 +73,9 @@ Grafik, Beschriftungen und Anschlusspunkte eingepasst. Mit **Einpassen** kehren
+ nach dem Zoomen oder Verschieben zur Gesamtansicht zurück.
+ Kreisbögen in einer Symbolbibliothek behalten Mittelpunkt, Radius, Start- und
+ Öffnungswinkel. Diese Werte lassen sich in den Eigenschaften des ausgewählten Bogens ändern.
++Mit **Kurve stutzen** zeigt der Mauszeiger den Abschnitt zwischen Schnittpunkten an.
++Ein Klick entfernt oder behält den Abschnitt je nach Modus. Aus einem gestutzten
++Kreis wird ein bearbeitbarer Kreisbogen.
+ Ein ausgewähltes Element zeigt **Griffe** wie die Formen einer Seite: die Ecken und
+ Kantenmitten von Rechtecken, die Ecken von Bildern (das Seitenverhältnis bleibt), die
+ Enden und Eckpunkte von Linien und Polylinien, vier Punkte eines Kreises für seinen
+diff --git a/docs/es/features/symbols.md b/docs/es/features/symbols.md
+index 01b7f91c5742b70ca37f3b0c891753138ea5a659..9cf7e9a48f39cca5c98f1dd1249cf101913887cc 100644
+--- a/docs/es/features/symbols.md
++++ b/docs/es/features/symbols.md
+@@ -77,6 +77,9 @@ se ajustan al lienzo. Use **Ajustar** para recuperar la vista completa tras ampl
+ desplazar el dibujo.
+ Los arcos circulares de una biblioteca de símbolos conservan el centro, el radio, el
+ ángulo inicial y el ángulo de barrido. Estos valores se editan en las propiedades del arco seleccionado.
++Con **Recortar curva**, apunte a un trazo para ver el tramo entre cruces. Haga clic
++para eliminarlo o conservarlo según el modo seleccionado. Un círculo recortado
++se convierte en un arco circular editable.
+ Un elemento seleccionado muestra **tiradores** como las formas de una página: las
+ esquinas y los puntos medios de los bordes de los rectángulos, las esquinas de las
+ imágenes (se conserva la relación de aspecto), los extremos y vértices de líneas y
+diff --git a/docs/features/symbols.md b/docs/features/symbols.md
+index eacc44a76610acaa2f652e7094f21f018db95a9c..fca22bcd38d07f3d1e675492a2c1da011f7b82f4 100644
+--- a/docs/features/symbols.md
++++ b/docs/features/symbols.md
+@@ -65,6 +65,9 @@ Selecting a symbol fits its graphics, labels and connection points to the canvas
+ Use **Fit** to restore the full view after zooming or panning.
+ Circular arcs in a symbol library retain their centre, radius, start angle and
+ sweep. These values can be edited in the properties of a selected arc.
++With **Trim curve**, point at a stroke to preview the span between crossings, then
++click to remove it or keep it, according to the selected mode. A trimmed circle
++becomes an editable circular arc.
+ A selected element shows **grips** like the shapes of a page: the corners and edge
+ middles of rectangles, the corners of images (the aspect ratio is kept), the ends and
+ corner points of lines and polylines, four points on a circle for its radius. Its round
+diff --git a/docs/fr/features/symbols.md b/docs/fr/features/symbols.md
+index de783940ecf86359c83157fb38ee240909138f2e..e7d2240ad8e9fd4bee744bb136669da865c76323 100644
+--- a/docs/fr/features/symbols.md
++++ b/docs/fr/features/symbols.md
+@@ -78,6 +78,9 @@ la vue son dessin, ses libellés et ses points de connexion. Cliquez sur **Ajust
+ pour retrouver la vue d'ensemble après un zoom ou un déplacement.
+ Les arcs de cercle d'une bibliothèque de symboles conservent leur centre, leur rayon,
+ leur angle de départ et leur angle de balayage. Ces valeurs se modifient dans les propriétés de l'arc sélectionné.
++Avec **Ajuster la courbe**, survolez un trait pour voir la portion entre les
++intersections, puis cliquez pour la supprimer ou la conserver selon le mode choisi.
++Un cercle ajusté devient un arc de cercle modifiable.
+ Un élément sélectionné montre des **poignées** comme les formes d'une page : les coins et
+ milieux des bords des rectangles, les coins des images (le rapport d'aspect est
+ conservé), les extrémités et sommets des lignes et polylignes, quatre points d'un cercle
+diff --git a/openecraft/src/app/symbol_editor.rs b/openecraft/src/app/symbol_editor.rs
+index 4143683272a5ed5e4856f50fe0383f486b4d117a..c00866b526deb49fe64ab00d25bfe82fe824943f 100644
+--- a/openecraft/src/app/symbol_editor.rs
++++ b/openecraft/src/app/symbol_editor.rs
+@@ -8,6 +8,7 @@ use openecraft_core::letter_codes;
+ use crate::io::Purpose;
+ use openecraft_core::symbols::{self, Prim};
+ use openecraft_core::symlib::{self, SymbolLibrary, UserPin, UserSymbol};
++use openecraft_core::symlib::trim::TrimMode;
+ use egui::RichText;
+ pub(crate) use openecraft_panes::app::symbol_editor::*;
+ 
+@@ -122,7 +123,19 @@ impl App {
+                         ui.text_edit_singleline(&mut se.text);
+                     });
+                 }
+-                let hint = tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid");
++                let hint = if se.tool == SymTool::Trim {
++                    let label = match se.trim_mode {
++                        TrimMode::Remove => tr("Remove indicated span"),
++                        TrimMode::Keep => tr("Keep indicated span"),
++                    };
++                    egui::ComboBox::from_id_salt("symbol_trim_mode").selected_text(label).truncate().show_ui(ui, |ui| {
++                        ui.selectable_value(&mut se.trim_mode, TrimMode::Remove, tr("Remove indicated span"));
++                        ui.selectable_value(&mut se.trim_mode, TrimMode::Keep, tr("Keep indicated span"));
++                    });
++                    tr("Point at a stroke to preview the span · click to trim · Esc to finish")
++                } else {
++                    tr("Wheel: zoom · right click: cancel · graphics snap to 0.5 mm, connection points to the 4 mm grid")
++                };
+                 if ui.available_height() >= 64.0 {
+                     egui::Panel::bottom("symbol_canvas_hint").frame(egui::Frame::NONE).show(ui, |ui| {
+                         ui.add(egui::Label::new(RichText::new(hint).weak()).truncate()).on_hover_text(hint);
+@@ -268,9 +281,10 @@ fn library_tools(ui: &mut egui::Ui, se: &mut SymbolEditor, prj: &mut Project, ac
+ fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
+     let icon_width = ui.spacing().interact_size.y;
+     let gap = ui.spacing().item_spacing.x;
++    let trim = tr("Trim curve");
+     let full_width = SymTool::ALL.iter().map(|(_, label, _)| {
+         button_text_width(ui, tr(label)).max(ui.spacing().interact_size.x)
+-    }).sum::<f32>() + gap * (SymTool::ALL.len() - 1) as f32;
++    }).sum::<f32>() + gap * SymTool::ALL.len() as f32 + icon_width + button_text_width(ui, trim);
+     let full = ui.available_width() >= full_width.ceil();
+     let quick = ui.available_width() >= 2.0 * icon_width + gap;
+     ui.horizontal(|ui| {
+@@ -280,6 +294,9 @@ fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
+                     se.set_tool(tool);
+                 }
+             }
++            if icons::toggle_button(ui, Icon::TrimCurve, trim, se.tool == SymTool::Trim).clicked() {
++                se.set_tool(SymTool::Trim);
++            }
+         } else if quick && icons::toggle_button(ui, Icon::Select, tr("⬉ Select"), se.tool == SymTool::Select).clicked() {
+             se.set_tool(SymTool::Select);
+         }
+@@ -292,6 +309,10 @@ fn drawing_tools(ui: &mut egui::Ui, se: &mut SymbolEditor) {
+                         ui.close();
+                     }
+                 }
++                if ui.selectable_label(se.tool == SymTool::Trim, trim).clicked() {
++                    se.set_tool(SymTool::Trim);
++                    ui.close();
++                }
+             });
+         }
+     });

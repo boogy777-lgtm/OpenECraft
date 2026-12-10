@@ -1,6 +1,7 @@
 """Replay the reviewed fork changes in a new Git checkout."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -10,8 +11,8 @@ import sys
 
 
 MANIFEST = Path(__file__).with_name("overlays.json")
+PATCHES = MANIFEST.with_name("patches")
 UPSTREAM = "https://github.com/nilres/OpenECraft.git"
-FORK = "https://github.com/boogy777-lgtm/OpenECraft.git"
 
 
 def git(source, *args, capture=False, env=None):
@@ -32,7 +33,7 @@ def replay(source, report_path, requested_sha):
     report = {
         "upstream_ref": "master",
         "pipeline_sha": os.environ.get("GITHUB_SHA"),
-        "overlay_ref": manifest["ref"],
+        "patch_base": commit_sha(manifest["base"]),
         "overlays": [],
     }
 
@@ -47,36 +48,28 @@ def replay(source, report_path, requested_sha):
         base = commit_sha(requested_sha) if requested_sha else master
         report["upstream_sha"] = base
         git(source, "merge-base", "--is-ancestor", base, master)
-        git(source, "fetch", "--no-tags", FORK, manifest["ref"])
-        stack = git(source, "rev-parse", "FETCH_HEAD", capture=True).strip()
-        commits = [commit_sha(item["commit"]) for item in manifest["overlays"]]
-        # The manifest must name the whole reviewed stack in order, without merges.
-        origin = git(source, "rev-parse", f"{stack}~{len(commits)}", capture=True).strip()
-        git(source, "merge-base", "--is-ancestor", origin, master)
-        report["overlay_base"] = origin
-        history = git(source, "rev-list", "--parents", f"{origin}..{stack}", capture=True)
-        rows = [line.split() for line in reversed(history.splitlines())]
-        if [row[0] for row in rows] != commits or any(len(row) != 2 for row in rows):
-            raise ValueError("Overlay ref does not contain exactly the listed commits in order")
+        git(source, "merge-base", "--is-ancestor", report["patch_base"], master)
         git(source, "switch", "--quiet", "--detach", base)
         git(source, "config", "user.name", "OpenECraft fork build")
         git(source, "config", "user.email", "openecraft-fork@users.noreply.github.com")
         date = git(source, "show", "-s", "--format=%cI", base, capture=True).strip()
         env = dict(os.environ, GIT_COMMITTER_DATE=date)
-        for item, commit in zip(manifest["overlays"], commits):
+        for item in manifest["patches"]:
+            patch = PATCHES / item["file"]
             entry = {**item, "status": "applying"}
             report["overlays"].append(entry)
-            before = git(source, "rev-parse", "HEAD", capture=True).strip()
             try:
-                git(source, "cherry-pick", "--ff", "--empty=drop", "--no-gpg-sign", commit, env=env)
-            except subprocess.CalledProcessError:
+                entry["sha256"] = hashlib.sha256(patch.read_bytes()).hexdigest()
+                before = git(source, "rev-parse", "HEAD", capture=True).strip()
+                git(source, "am", "--3way", "--no-gpg-sign", str(patch.resolve()), env=env)
+            except (OSError, subprocess.CalledProcessError):
                 entry["status"] = "failed"
                 entry["git_status"] = git(source, "status", "--short", capture=True).splitlines()
                 raise
             after = git(source, "rev-parse", "HEAD", capture=True).strip()
             entry.update(status="already applied" if before == after else "applied", result=after)
         report["build_sha"] = git(source, "rev-parse", "HEAD", capture=True).strip()
-    except (ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         report["error"] = str(error)
         raise
     finally:
