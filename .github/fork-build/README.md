@@ -7,8 +7,10 @@ current upstream head, or enter a full SHA from its history.
 
 The workflow takes the ordered stack from [`overlays.json`](overlays.json),
 which pins the reviewed ports of PRs #461, #463 and #464 (arcs before trim),
-followed by the assistant's HTTP 415 fix. Upstream and the overlay branch are
-fetched read-only. Work happens in a new checkout; it does not change either
+followed by the assistant's HTTP 415 fix. A final build-check commit keeps the
+existing clamping behavior explicit in the upstream move/copy dialogs and
+cleans up the symbol editor port. Upstream and the overlay branch are fetched
+read-only. Work happens in a new checkout; it does not change either
 repository or the existing PR branches.
 
 An installer is available in **Artifacts** on a successful run. The ZIP
