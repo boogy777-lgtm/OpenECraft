@@ -16,7 +16,11 @@ runs:
     - name: Workspace tests
       shell: pwsh
       working-directory: source
-      run: cargo test --workspace --locked
+      run: |
+        # Relative-path fixtures need the checkout's drive; project-copy fixtures must be outside Git.
+        $env:TEMP = $env:RUNNER_TEMP
+        $env:TMP = $env:RUNNER_TEMP
+        cargo test --workspace --locked
     - name: Native Clippy
       shell: pwsh
       working-directory: source
