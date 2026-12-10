@@ -1,0 +1,60 @@
+name: Fork Windows build
+
+on:
+  schedule:
+    - cron: '41 3 * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_sha:
+        description: 'Full commit SHA on upstream master (blank: current master)'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency: fork-windows-build
+
+jobs:
+  windows:
+    if: github.repository == 'boogy777-lgtm/OpenECraft' && github.ref == 'refs/heads/master'
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Replay fork changes
+        id: replay
+        shell: bash
+        env:
+          UPSTREAM_SHA: ${{ inputs.upstream_sha }}
+        run: |
+          python .github/fork-build/replay.py source fork-build.json --upstream-sha "$UPSTREAM_SHA"
+          sha=$(git -C source rev-parse HEAD)
+          echo "artifact=OpenECraft-fork-${sha:0:12}-${GITHUB_SHA:0:12}-windows-x64" >> "$GITHUB_OUTPUT"
+          echo "OPENECRAFT_BUILD_ID=$sha" >> "$GITHUB_ENV"
+      - name: Check for an existing installer
+        id: existing
+        if: github.event_name == 'schedule'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ steps.replay.outputs.artifact }}
+        run: |
+          count=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/artifacts" \
+            -f "name=$ARTIFACT" --jq '[.artifacts[] | select(.expired == false)] | length')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+      - name: Verify and package
+        if: steps.existing.outputs.count == '' || steps.existing.outputs.count == '0'
+        uses: ./.github/fork-build/windows
+      - uses: actions/upload-artifact@v7
+        if: steps.existing.outputs.count == '' || steps.existing.outputs.count == '0'
+        with:
+          name: ${{ steps.replay.outputs.artifact }}
+          path: delivery/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: fork-build-diagnostics
+          path: fork-build.json

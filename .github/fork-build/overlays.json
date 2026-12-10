@@ -1,0 +1,27 @@
+{
+  "ref": "refs/heads/fork/overlays/d839242b",
+  "overlays": [
+    {
+      "name": "Resizable symbol editor",
+      "upstream_pr": 461,
+      "original": "47298c65cdc867314b560b4b60de59a6c4d3187d",
+      "commit": "b1c019e2d6a97033201c3bd38b14ae66ea8ca7e2"
+    },
+    {
+      "name": "Editable circular arcs",
+      "upstream_pr": 463,
+      "original": "ae5188404e436ff448dfeaeae494cb44c2e9b768",
+      "commit": "3ae77789fe290aeab294789ba919a1dea0b749a5"
+    },
+    {
+      "name": "Curve trimming (needs editable arcs)",
+      "upstream_pr": 464,
+      "original": "50f3ad6089e1d2ddb1ce1fc0e2ef89ab7f150789",
+      "commit": "60ac0f96fb440a4d4fd8b66e7d69efd3a82bcfba"
+    },
+    {
+      "name": "Assistant: send exactly one JSON Content-Type",
+      "commit": "4fb78da0e2377a7171e6507b2894be1cf50d4bd1"
+    }
+  ]
+}

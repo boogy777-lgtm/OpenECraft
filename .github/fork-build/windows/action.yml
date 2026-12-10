@@ -1,0 +1,45 @@
+name: Verify and package OpenECraft for Windows
+description: Run the OpenECraft checks and build the installer from the replayed source.
+runs:
+  using: composite
+  steps:
+    - uses: dtolnay/rust-toolchain@1.97.0
+      with:
+        components: clippy
+        targets: wasm32-unknown-unknown
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: source -> target
+    - uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-about@0.9.3
+    - name: Workspace tests
+      shell: pwsh
+      working-directory: source
+      run: cargo test --workspace --locked
+    - name: Native Clippy
+      shell: pwsh
+      working-directory: source
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Web Clippy
+      shell: pwsh
+      working-directory: source
+      run: cargo clippy -p openecraft -p openecraft-parts-manager -p openecraft-website --target wasm32-unknown-unknown --locked -- -D warnings
+    - name: Inno Setup
+      shell: pwsh
+      run: choco install innosetup --no-progress -y
+    - name: Package
+      shell: pwsh
+      working-directory: source
+      run: powershell -ExecutionPolicy Bypass -File installer/windows/build.ps1
+    - name: Collect installer and provenance
+      shell: pwsh
+      run: |
+        $installers = @(Get-ChildItem source/target/installer/*-setup.exe)
+        if ($installers.Count -ne 1) { throw 'Expected exactly one Windows installer' }
+        New-Item -ItemType Directory delivery | Out-Null
+        $name = "OpenECraft-fork-$($env:OPENECRAFT_BUILD_ID.Substring(0, 12))-x64-setup.exe"
+        Copy-Item $installers[0].FullName "delivery/$name"
+        Copy-Item fork-build.json delivery/
+        $hash = (Get-FileHash "delivery/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $name" | Set-Content delivery/SHA256SUMS -Encoding ascii
