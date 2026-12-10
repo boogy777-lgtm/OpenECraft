@@ -36,6 +36,25 @@ fn chats_are_kept_with_the_request_as_title() {
 }
 
 #[test]
+fn a_chat_request_sends_one_json_content_type() {
+    let mut provider = Provider::new(Kind::Custom, "deepseek");
+    provider.url = "https://api.deepseek.com".into();
+    provider.model = "deepseek-flash".into();
+    let sent = provider.chat_request("test-key", &openecraft_assistant::provider::Request {
+        model: &provider.model,
+        system: "",
+        tools: &[],
+        messages: &[],
+    });
+    let req = request(sent);
+    let content_types: Vec<_> = req.headers.headers.iter()
+        .filter(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+        .map(|(_, value)| value.as_str())
+        .collect();
+    assert_eq!(content_types, ["application/json"]);
+}
+
+#[test]
 fn an_error_answer_ends_the_request_with_its_message() {
     let mut a = Assistant::new(Settings::default());
     a.settings.add(Kind::Anthropic);

@@ -540,6 +540,10 @@ fn request(r: HttpRequest) -> ehttp::Request {
         Method::Get => ehttp::Request::get(&r.url),
         Method::Post => ehttp::Request::post(&r.url, r.body),
     };
+    // ehttp adds text/plain to POSTs; appending JSON leaves the first value in place.
+    if r.headers.iter().any(|(key, _)| key.eq_ignore_ascii_case("content-type")) {
+        req.headers.headers.retain(|(key, _)| !key.eq_ignore_ascii_case("content-type"));
+    }
     for (k, v) in r.headers {
         req.headers.insert(k, v);
     }

@@ -5,6 +5,9 @@ its GitHub release ([docs/releasing.md](docs/releasing.md)).
 
 ## [0.1.6] - unreleased
 
+- **AI assistant:** JSON requests send one content type, preventing HTTP 415
+  responses from DeepSeek and other providers that use the first value.
+
 - **Trim curve in the symbol editor**: point at a stroke and click to remove or keep
   the indicated span. The same operation is available as `trim_symbol_curve` from
   the command line and MCP.
