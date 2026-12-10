@@ -1,12 +1,13 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: boogy777-lgtm <boogy777@gmail.com>
-Date: Fri, 4 Dec 2026 12:53:36 +0500
+Date: Thu, 10 Dec 2026 09:11:53 +0500
 Subject: [PATCH] Add curve trimming to the symbol editor and CLI/MCP
 
 Use the same intersection plan for the highlighted span, the applied
 edit and the trim_symbol_curve command.
 ---
  CHANGELOG.md                                  |   4 +
+ crates/openecraft-api/src/builtin.rs          |   2 +-
  crates/openecraft-api/src/builtin/drawing.rs  |  28 ++
  .../src/builtin/drawing/tests.rs              |  22 +
  .../src/catalog/editor/required.tsv           |   4 +
@@ -24,7 +25,7 @@ edit and the trim_symbol_curve command.
  docs/features/symbols.md                      |   3 +
  docs/fr/features/symbols.md                   |   3 +
  openecraft/src/app/symbol_editor.rs           |  25 +-
- 18 files changed, 833 insertions(+), 6 deletions(-)
+ 19 files changed, 834 insertions(+), 7 deletions(-)
  create mode 100644 crates/openecraft-model/src/symlib/trim.rs
  create mode 100644 crates/openecraft-model/src/symlib/trim/tests.rs
 
@@ -43,6 +44,19 @@ index b71333536af8050b25e1892947338fc04ee8d507..5649d40e44960108c726c9c237994f23
  - **Editable circular arcs in symbols**: symbol libraries can store a circular arc
    with its centre, radius, start angle and sweep. The symbol editor can edit these
    properties without turning the arc into a polyline.
+diff --git a/crates/openecraft-api/src/builtin.rs b/crates/openecraft-api/src/builtin.rs
+index 85311c826bfefebd52a74be4ddbc2ab7af7670d0..80506bfdf0ca2b4763847bb00687f29988edbe9a 100644
+--- a/crates/openecraft-api/src/builtin.rs
++++ b/crates/openecraft-api/src/builtin.rs
+@@ -304,7 +304,7 @@ pub const TYPED: &[&str] = &[
+     // wiring
+     "renumber_wires", "set_wire_numbering", "mark_wire", "set_marking_scheme", "move_marking_column", "mark_mounted", "remove_old_wiring_marks",
+     // drawing
+-    "merge_symbol_definitions", "set_pin_connection_directions", "import_ema", "set_symbol_junction_paths", "wire_settings",
++    "merge_symbol_definitions", "trim_symbol_curve", "set_pin_connection_directions", "import_ema", "set_symbol_junction_paths", "wire_settings",
+     "insert_macro", "create_symbol_from_image", "import_eplan_symbol_definitions", "make_macro", "list_symbols", "place_symbol", "place_part", "update_symbol", "place_pin_label", "place_contact_image", "add_wire", "connect", "update_wire",
+     "add_text", "update_text", "move_layer", "rename_layer", "remove_layer", "move_items", "move_wire_end", "align_items", "distribute_items", "place_interruption_texts", "copy_items", "delete_items",
+     "route", "autoconnect", "preview_core_labels", "align_core_labels", "preview_cable_definition", "apply_cable_definition", "add_cable_definition",
 diff --git a/crates/openecraft-api/src/builtin/drawing.rs b/crates/openecraft-api/src/builtin/drawing.rs
 index 372d25136ae3b23032e4d845bf42e3f450512465..ac55ee1227d2df853c291d5a835d94116da42b0a 100644
 --- a/crates/openecraft-api/src/builtin/drawing.rs
@@ -130,7 +144,7 @@ index 46fbc089b71721d59d2f974cb00099e7c8ca83ee..27efe7098bebd3b894431b38285db3f8
  fn core_label_preview_and_alignment_are_registered_and_guarded() {
      let mut session = new_session();
 diff --git a/crates/openecraft-i18n/src/catalog/editor/required.tsv b/crates/openecraft-i18n/src/catalog/editor/required.tsv
-index 67ce85124bb2a118c7100fa48ef474de6299bab2..b2a582a3a24aa62265353bff1d00ea76b7cd57a5 100644
+index 67ce85124bb2a118c7100fa48ef474de6299bab2..90b2a9f0679711f04887871055c6bb2d57b20d00 100644
 --- a/crates/openecraft-i18n/src/catalog/editor/required.tsv
 +++ b/crates/openecraft-i18n/src/catalog/editor/required.tsv
 @@ -1535,6 +1535,7 @@ KBL (VDA 4964) for harness manufacturing: parts, connectors, wires, connections
@@ -149,14 +163,14 @@ index 67ce85124bb2a118c7100fa48ef474de6299bab2..b2a582a3a24aa62265353bff1d00ea76
  Points	Punkte	Points	Puntos
  Polygon	Polygon	Polygone	Polígono
  Polyline	Polylinie	Polyligne	Polilínea
-@@ -2520,6 +2522,7 @@ Remove from the harness	Aus dem Kabelbaum entfernen	Retirer du faisceau	Quitar d
+@@ -2519,6 +2521,7 @@ Remove from the group	Aus der Gruppe entfernen	Retirer du groupe	Quitar del grup
+ Remove from the harness	Aus dem Kabelbaum entfernen	Retirer du faisceau	Quitar del mazo
  Remove from the list	Aus der Liste entfernen	Retirer de la liste	Quitar de la lista
  Remove from the station	Aus der Station entfernen	Retirer de la station	Quitar de la estación
- Remove line breaks	Zeilenumbrüche entfernen	Supprimer les sauts de ligne	Quitar los saltos de línea
 +Remove indicated span	Angezeigten Abschnitt entfernen	Supprimer la portion indiquée	Eliminar el tramo indicado
+ Remove line breaks	Zeilenumbrüche entfernen	Supprimer les sauts de ligne	Quitar los saltos de línea
  Remove numbers	Nummern entfernen	Supprimer les numéros	Quitar números
  Remove part	Artikel entfernen	Retirer l'article	Quitar artículo
- Remove profile	Profil entfernen	Supprimer le profil	Eliminar perfil
 @@ -3397,6 +3400,7 @@ Town	Ort	Ville	Localidad
  Transfer project parts to database	Projektartikel in die Datenbank übernehmen	Transférer les articles du projet dans la base	Transferir los artículos del proyecto a la base de datos
  Translate the project texts; documentation per language	Projekttexte übersetzen; Dokumentation je Sprache	Traduire les textes du projet ; documentation par langue	Traducir los textos del proyecto; documentación por idioma
@@ -202,7 +216,7 @@ index a189ea52f28fb3f047a958fdcad4e8182fe351ee..63cbaae4f5e14dd93c70054f5c03346e
  Turn about the vertical, counter-clockwise seen from above (90 °: the fronts face to the right)	Поворот вокруг вертикальной оси, против часовой стрелки при виде сверху (90 °: лицевые стороны обращены вправо)
  Turn along a vertical conductor	Повернуть вдоль вертикального проводника
 diff --git a/crates/openecraft-i18n/src/catalog/plugins/required.tsv b/crates/openecraft-i18n/src/catalog/plugins/required.tsv
-index 6fd0dc0ee8e0a97f623fa77325bc491cea1f0394..c42d11f9dfe023ebce4ee872d0891043835a3da3 100644
+index 6fd0dc0ee8e0a97f623fa77325bc491cea1f0394..e03cbd4cba1af4c488a129ef479944ca9bcc9279 100644
 --- a/crates/openecraft-i18n/src/catalog/plugins/required.tsv
 +++ b/crates/openecraft-i18n/src/catalog/plugins/required.tsv
 @@ -684,6 +684,7 @@ Junction paths with links (zero-based pin pairs) and optional directed flag	Knot
@@ -221,16 +235,16 @@ index 6fd0dc0ee8e0a97f623fa77325bc491cea1f0394..c42d11f9dfe023ebce4ee872d0891043
  Maximum fill of a carrier in percent	Maximale Füllung eines Kabelträgers in Prozent	Remplissage maximal d'un support en pour cent	Llenado máximo de un soporte en porcentaje
  Maximum operating pressure in bar	Maximaler Betriebsdruck in bar	Pression de service maximale en bar	Presión de servicio máxima en bar
  Mean cell temperature in °C (default 25)	Mittlere Zelltemperatur in °C (Vorgabe 25)	Température de cellule moyenne en °C (par défaut 25)	Temperatura de célula media en °C (por defecto 25)
-@@ -1793,6 +1795,7 @@ Town of the site	Ort des Standorts	Ville du site	Localidad del emplazamiento
+@@ -1792,6 +1794,7 @@ Top left corner of the picture in the floor plan of the building, z in mm	Linke
+ Town of the site	Ort des Standorts	Ville du site	Localidad del emplazamiento
  Traces local drawn routes between exact connection points, including interruption points	Verfolgt lokale gezeichnete Wege zwischen genauen Anschlusspunkten einschließlich Abbruchstellen	Trace les chemins locaux dessinés entre les points de connexion exacts, y compris les points d’interruption	Traza rutas locales dibujadas entre puntos de conexión exactos, incluidos los puntos de interrupción
  Translated line	Übersetzte Zeile	Ligne traduite	Línea traducida
- Turn about the origin in degrees, counter-clockwise	Drehung um den Ursprung in Grad, gegen den Uhrzeigersinn	Rotation autour de l'origine en degrés, dans le sens antihoraire	Giro alrededor del origen en grados, en sentido antihorario
 +Trims a user symbol stroke at the crossings around the indicated point	Stutzt eine Linie eines Benutzersymbols an den Schnittpunkten beiderseits des angegebenen Punkts	Ajuste un trait de symbole utilisateur aux intersections de part et d’autre du point indiqué	Recorta un trazo del símbolo de usuario en las intersecciones a ambos lados del punto indicado
+ Turn about the origin in degrees, counter-clockwise	Drehung um den Ursprung in Grad, gegen den Uhrzeigersinn	Rotation autour de l'origine en degrés, dans le sens antihoraire	Giro alrededor del origen en grados, en sentido antihorario
  Turn about the vertical in degrees, counter-clockwise seen from above	Drehung um die Senkrechte in Grad, von oben gesehen gegen den Uhrzeigersinn	Rotation autour de la verticale en degrés, dans le sens antihoraire vu de dessus	Giro alrededor de la vertical en grados, en sentido antihorario visto desde arriba
  Turn about the vertical in degrees, counter-clockwise seen from above (90: the fronts face to the right)	Drehung um die Senkrechte in Grad, von oben gesehen gegen den Uhrzeigersinn (90: die Fronten zeigen nach rechts)	Rotation autour de la verticale en degrés, dans le sens antihoraire vu d'en haut (90 : les façades sont tournées vers la droite)	Giro alrededor de la vertical en grados, en sentido antihorario visto desde arriba (90: los frentes miran a la derecha)
- Turns the value a property's format computes into the object's own value (one undo step); reset_property lets the format apply again	Macht den Wert, den das Format einer Eigenschaft berechnet, zum eigenen Wert des Objekts (ein Rückgängig-Schritt); reset_property lässt das Format wieder gelten	Fait de la valeur que calcule le format d'une propriété la valeur propre de l'objet (une seule étape d'annulation) ; reset_property rétablit le format	Convierte el valor que calcula el formato de una propiedad en el valor propio del objeto (un solo paso de deshacer); reset_property vuelve a aplicar el formato
 diff --git a/crates/openecraft-i18n/src/catalog/plugins/ru.tsv b/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
-index 9129f350d65aaad7b732288ae8ec3ac716017025..aca80a7a4b07c6277cba1549fd4f3a7adc6686d7 100644
+index 9129f350d65aaad7b732288ae8ec3ac716017025..27c1af4692cf579ac0d84b45448b329f68b5a109 100644
 --- a/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
 +++ b/crates/openecraft-i18n/src/catalog/plugins/ru.tsv
 @@ -436,6 +436,7 @@ Jumper number	Номер перемычки
@@ -249,14 +263,14 @@ index 9129f350d65aaad7b732288ae8ec3ac716017025..aca80a7a4b07c6277cba1549fd4f3a7a
  Maximum fill of a carrier in percent	Максимальное заполнение кабельной конструкции в процентах
  Maximum operating pressure in bar	Максимальное рабочее давление в bar
  Measuring range or set point	Диапазон измерения или уставка
-@@ -1184,6 +1186,7 @@ Top edge on the face in mm	Верхний край на поверхности 
+@@ -1183,6 +1185,7 @@ Top edge in the coordinates of the face it is parallel to, mm	Верхний к
+ Top edge on the face in mm	Верхний край на поверхности в мм
  Top edge on the mounting plate in mm	Верхний край на монтажной панели в мм
  Translated line	Переведённая строка
- Turn about the origin in degrees, counter-clockwise	Поворот вокруг начала координат в градусах, против часовой стрелки
 +Trims a user symbol stroke at the crossings around the indicated point	Усекает линию пользовательского символа по пересечениям с обеих сторон указанной точки
+ Turn about the origin in degrees, counter-clockwise	Поворот вокруг начала координат в градусах, против часовой стрелки
  Turn about the vertical in degrees, counter-clockwise seen from above (90: the fronts face to the right)	Поворот вокруг вертикальной оси в градусах, против часовой стрелки при виде сверху (90: лицевые стороны обращены вправо)
  Two wires at a connection point share a twin ferrule	Два провода в точке подключения получают общий двойной наконечник
- Unit, e.g. A	Единица, например A
 diff --git a/crates/openecraft-model/src/symlib.rs b/crates/openecraft-model/src/symlib.rs
 index b354a9337bc635480a3603720b53865e7e06b0af..46e045f938676e7a30dbe48edbac46fdf8c32f9a 100644
 --- a/crates/openecraft-model/src/symlib.rs

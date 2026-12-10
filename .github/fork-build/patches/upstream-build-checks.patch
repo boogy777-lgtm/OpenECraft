@@ -1,14 +1,16 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: boogy777-lgtm <boogy777@gmail.com>
-Date: Thu, 10 Dec 2026 08:23:10 +0500
+Date: Thu, 10 Dec 2026 09:11:53 +0500
 Subject: [PATCH] Keep the upstream build checks clean
 
 State the unchanged clamping policy for move/copy dialog offsets.
 Let the command test closure's borrow end after its last use.
+Assert that a dangling link produces a protected external change.
 ---
- crates/openecraft-api/src/host/tests.rs | 1 -
- openecraft/src/app/arrange_ui.rs        | 8 ++++----
- 2 files changed, 4 insertions(+), 5 deletions(-)
+ crates/openecraft-api/src/host/tests.rs          | 1 -
+ crates/openecraft-core/src/store/layout/tests.rs | 3 ++-
+ openecraft/src/app/arrange_ui.rs                 | 8 ++++----
+ 3 files changed, 6 insertions(+), 6 deletions(-)
 
 diff --git a/crates/openecraft-api/src/host/tests.rs b/crates/openecraft-api/src/host/tests.rs
 index 1d03cae83123862004bf0a9243073c094607c932..ce357f3039cc682c33698071fc9ab691721ec979 100644
@@ -22,6 +24,20 @@ index 1d03cae83123862004bf0a9243073c094607c932..ce357f3039cc682c33698071fc9ab691
      h.undo(&mut prj);
      assert_eq!(prj.library_ids["property"].get("user.b"), Some(&id));
      h.undo(&mut prj);
+diff --git a/crates/openecraft-core/src/store/layout/tests.rs b/crates/openecraft-core/src/store/layout/tests.rs
+index a7ddfe9813edbdefe1d43a3334fa6b5d5a881d1d..3965f523301c7e9fde5c503fb3dd8097076d23a9 100644
+--- a/crates/openecraft-core/src/store/layout/tests.rs
++++ b/crates/openecraft-core/src/store/layout/tests.rs
+@@ -2126,7 +2126,8 @@ fn a_commit_leaves_a_linked_page_whose_target_is_gone_and_makes_no_target() {
+     memory.link(&path, &target).unwrap();
+     let mut edited = loaded.clone();
+     edited.pages[0].name.push_str(" (edited)");
+-    store.commit(&Changeset::between(Some(&loaded), &edited).unwrap()).unwrap();
++    assert!(store.commit(&Changeset::between(Some(&loaded), &edited).unwrap()).is_err());
++    assert_eq!(store.saved().foreign, 1, "the dangling link counts as a foreign change");
+     assert!(!fs.exists(Path::new("/mem/gone-link/share")), "no folder of the target is made");
+     assert!(fs.list(path.parent().unwrap()).unwrap().into_iter().any(|e| e.path == path && e.stat.is_link), "the link stays");
+ }
 diff --git a/openecraft/src/app/arrange_ui.rs b/openecraft/src/app/arrange_ui.rs
 index b0a779718504df83f5c37529d75e346b6eed1fd8..4737011f23ba141f6f9747872cda658c0af2edbc 100644
 --- a/openecraft/src/app/arrange_ui.rs
