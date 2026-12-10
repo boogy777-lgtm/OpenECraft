@@ -648,3 +648,6 @@ pub fn next_pin_label(u: &UserSymbol) -> String {
 pub fn snap(q: P, step: f32) -> P {
     p((q.x / step).round() * step, (q.y / step).round() * step)
 }
+
+#[cfg(test)]
+mod tests;
