@@ -1,5 +1,5 @@
 {
-  "ref": "refs/heads/fork/overlays/d839242b-r3",
+  "ref": "refs/heads/fork/overlays/d839242b-r4",
   "overlays": [
     {
       "name": "Resizable symbol editor",
@@ -25,7 +25,7 @@
     },
     {
       "name": "Build checks: preserve existing dialog behavior and clean up symbol editor port",
-      "commit": "1418b577ac8a0f3a721ef80115d97a0883e7bcbb"
+      "commit": "d27ed3b4a4bb4903716f8ce75c9399b4fd9c7da0"
     }
   ]
 }
